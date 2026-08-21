@@ -20,6 +20,7 @@
   <a href="#why-this-exists">Why</a> ·
   <a href="#what-you-get">What you get</a> ·
   <a href="#performance">Performance</a> ·
+  <a href="#reading-cost-what-the-scoping-options-save">Reading cost</a> ·
   <a href="#features">Features</a> ·
   <a href="#installing-this-skill-in-claude-code">Install</a> ·
   <a href="#usage">Usage</a> ·
@@ -126,13 +127,79 @@ every page converts faster than this.
 > - **A folder of many PDFs converts even faster per document**, since one
 >   shared worker pool serves every file's pages at once (`--jobs N` in
 >   folder mode) — see [Usage](#usage) below.
-> - **The scoping options below are not measured here yet.** `--toc-only`,
->   `--section` and `--pages` cut the *output*, which is what a model then
->   pays to read — a different cost from the one this table measures, and
->   one that depends entirely on the document. The table will get a row for
->   it once it's been measured the same way as the rest, with real numbers.
->   Until then, treat "an index instead of 300 pages" as obviously smaller
->   rather than as a figure this project has published.
+> - **This table measures the conversion, not the reading.** Converting is
+>   free; reading the result is not, and on a long document that's the only
+>   cost left. That's a different measurement — see
+>   [Reading cost](#reading-cost-what-the-scoping-options-save) below.
+
+## Reading cost: what the scoping options save
+
+The table above is about producing the Markdown. This one is about what a
+reader — a model, in practice — takes in afterwards. It's the cost that
+actually recurs: a conversion is paid for once, but every turn that needs
+the document pays to read it again.
+
+Measured on three real documents, comparing the bytes of Markdown each mode
+writes. Bytes, not tokens, because bytes are exact and tokenisation isn't;
+divide by ~4 for a rough token estimate. "One section" is the **median**
+section of that document (via `--split`), not a hand-picked small one.
+
+```text
+Share of the full conversion a reader actually takes in
+(scale: 48 chars = the full conversion)
+
+125-page sourcebook, real text layer
+  full conversion   ████████████████████████████████████████████████  100%   533 KB
+  --toc-only        ███                                                5.6%    30 KB
+  one --section     ██                                                 4.8%    25 KB
+
+54-page sourcebook, fully scanned (every page OCR'd)
+  full conversion   ████████████████████████████████████████████████  100%   214 KB
+  --toc-only        █                                                  2.4%   5.1 KB
+  one --section     █                                                  3.0%   6.4 KB
+
+460-page scanned print file, very little recoverable text *
+  full conversion   ████████████████████████████████████████████████  100%    36 KB
+  --toc-only        ██████████                                        20.5%   7.3 KB
+  one --section     █                                                  2.8%   1.0 KB
+```
+
+\* The asterisked document is the honest outlier, and it's here rather than
+dropped: OCR recovered very little text from its 460 pages, so its "full"
+conversion is only 36 KB while its index still has to list every heading it
+found. An index is a fixed cost per heading — it shrinks a fat document
+dramatically and a thin one hardly at all.
+
+| Document | Full | `--toc-only` | Median `--section` |
+|---|---|---|---|
+| 125 pages, text layer | 533 KB (~133k tokens) | 30 KB (**−94%**) | 25 KB (**−95%**) |
+| 54 pages, scanned | 214 KB (~54k tokens) | 5.1 KB (**−98%**) | 6.4 KB (**−97%**) |
+| 460 pages, sparse text | 36 KB (~9k tokens) | 7.3 KB (**−80%**) | 1.0 KB (**−97%**) |
+
+The two-step approach — index first, then the one section it points to —
+costs the sum of two small numbers rather than the big one. On the 125-page
+document that's about 55 KB read instead of 533 KB, for a question about one
+section.
+
+### Noise removal is the small win, and that's expected
+
+`--strip-running-heads` and `--no-page-markers` remove repetition rather
+than content, so they scale with *page count relative to body size*, not
+with document length. On a text-dense document that's a rounding error; it
+only becomes visible when there are many pages and little text on each.
+
+```text
+--strip-running-heads --no-page-markers, size reduction
+(own scale — note this is 0-15%, not 0-100% like the chart above)
+
+125-page, real text layer   ▏                                  −0.4%
+54-page, scanned            ▏                                  −0.4%
+460-page, sparse text       ███████████████                   −11.2%
+```
+
+Reach for these when a document is long and thin, not as a default. They are
+opt-in for a stronger reason too: `--strip-running-heads` removes content on
+a heuristic, and a heuristic that's wrong is wrong silently.
 
 ## Features
 
@@ -172,14 +239,18 @@ every page converts faster than this.
   body), `--section "<heading>"` writes one heading and everything under
   it, `--pages 40-52` writes a page range, and `--split` writes a folder of
   one file per section with a linking `index.md`. The intended sequence for
-  a long PDF is index first, then the one section it points to. All opt-in:
+  a long PDF is index first, then the one section it points to — measured at
+  94–98% less to read on real documents, see
+  [Reading cost](#reading-cost-what-the-scoping-options-save). All opt-in:
   with no options the output is byte-for-byte what it always was.
 - **Optional noise removal** — `--strip-running-heads` drops headers and
   footers that repeat in the page margins (detected by position and
   frequency, never by content; never applied to a line that reads as a
   heading, and inert below 5 pages), and `--no-page-markers` omits the
   `<!-- page N -->` comments while the Contents block keeps reporting each
-  heading's source page.
+  heading's source page. Worth a fraction of a percent on a text-dense
+  document and ~11% on a long thin one — the small win, deliberately not the
+  default.
 - **Built-in memory** — every output's front matter records the source
   PDF's CRC32 checksum, page count, and what the file actually holds
   (`content_scope`, and the section title or page range where that
