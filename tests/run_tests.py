@@ -344,6 +344,67 @@ def test_scope_flags_are_mutually_exclusive(work):
     assert "mutually exclusive" in proc.stderr, proc.stderr
 
 
+# --------------------------------------------------------------------------
+# Cache: CRC32 alone isn't identity any more
+# --------------------------------------------------------------------------
+
+@test
+def test_different_scope_is_not_a_noop(work):
+    """The bug the scoping options introduce: same PDF, same output path, but
+    a request for different content. The CRC32 matches and the run must
+    happen anyway."""
+    pdf = os.path.join(work, "simple.pdf")
+    out = os.path.join(work, "shared-name.md")
+    run_ok(pdf, out, "--pages", "1")
+    assert "page_range: 1-1" in read(out)
+
+    proc = run_ok(pdf, out)
+    assert "Up to date" not in proc.stdout, "an index/slice satisfied a full-conversion request"
+    full = read(out)
+    assert "content_scope" not in full, full
+    assert "# Appendix" in full, "the full conversion never happened"
+
+
+@test
+def test_same_scope_is_still_a_noop(work):
+    pdf = os.path.join(work, "simple.pdf")
+    run_ok(pdf, "--section", "Appendix")
+    proc = run_ok(pdf, "--section", "Appendix")
+    assert "Up to date" in proc.stdout, proc.stdout
+
+
+@test
+def test_different_page_range_is_not_a_noop(work):
+    pdf = os.path.join(work, "simple.pdf")
+    out = os.path.join(work, "range.md")
+    run_ok(pdf, out, "--pages", "1")
+    proc = run_ok(pdf, out, "--pages", "2")
+    assert "Up to date" not in proc.stdout, proc.stdout
+    assert "page_range: 2-2" in read(out)
+
+
+@test
+def test_different_section_is_not_a_noop(work):
+    pdf = os.path.join(work, "simple.pdf")
+    out = os.path.join(work, "sec.md")
+    run_ok(pdf, out, "--section", "Appendix")
+    proc = run_ok(pdf, out, "--section", "Overview")
+    assert "Up to date" not in proc.stdout, proc.stdout
+    assert "section_title: Overview" in read(out)
+
+
+@test
+def test_list_cache_distinguishes_scopes(work):
+    pdf = os.path.join(work, "simple.pdf")
+    run_ok(pdf)
+    run_ok(pdf, "--toc-only")
+    run_ok(pdf, "--section", "Appendix")
+    proc = run_ok("--list-cache", work)
+    assert "toc-only" in proc.stdout, proc.stdout
+    assert "section: Appendix" in proc.stdout, proc.stdout
+    assert proc.stdout.count("up to date") == 3, proc.stdout
+
+
 @test
 def test_unknown_option_is_rejected(work):
     proc = run(os.path.join(work, "simple.pdf"), "--nope")
@@ -352,12 +413,18 @@ def test_unknown_option_is_rejected(work):
 
 
 def main(selectors):
-    work = tempfile.mkdtemp(prefix="pdf2md-tests-")
+    root = tempfile.mkdtemp(prefix="pdf2md-tests-")
     try:
-        make_fixtures.build_all(work)
+        fixtures = make_fixtures.build_all(os.path.join(root, "fixtures"))
         selected = [t for t in TESTS if not selectors or any(s in t.__name__ for s in selectors)]
         failures = []
         for t in selected:
+            # Each test gets its own copy of the fixtures: conversions write
+            # next to their source PDF by default, and --list-cache reports
+            # every output in a folder, so a shared directory would make one
+            # test's leftovers show up in another's assertions.
+            work = os.path.join(root, t.__name__)
+            shutil.copytree(fixtures, work)
             try:
                 t(work)
             except AssertionError as exc:
@@ -373,7 +440,7 @@ def main(selectors):
             print(f"\n=== {name} ===\n{message}")
         return 1 if failures else 0
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

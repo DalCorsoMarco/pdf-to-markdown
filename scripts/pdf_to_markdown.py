@@ -735,11 +735,58 @@ def _read_front_matter(md_path):
     return dict(FRONT_MATTER_FIELD_RE.findall(head[:end]))
 
 
-def read_existing_crc32(md_path):
-    """Peek at an existing output file's front matter for its recorded CRC32,
-    without reading the whole (possibly large) file."""
+def describe_scope(front_matter):
+    """One-column summary of which slice of its source PDF an output holds --
+    'full', 'toc-only', 'pages 5-12', 'section: Maintenance Schedule'."""
+    scope = front_matter.get("content_scope", "full")
+    if scope == "pages":
+        return f"pages {front_matter.get('page_range', '?')}"
+    if scope == "section":
+        return f"section: {front_matter.get('section_title', '?')}"
+    return scope
+
+
+def output_is_current(md_path, crc32, options):
+    """True when an existing .md already holds exactly what this run would
+    produce, so the run can be skipped.
+
+    CRC32 alone stopped being sufficient the moment one PDF could produce
+    several different outputs: an index or a five-page slice carries the same
+    source checksum as the full conversion, and treating it as up to date
+    would hand back a file that answers a different question than the one
+    asked. The scope has to match too."""
     fm = _read_front_matter(md_path)
-    return fm.get("source_crc32") if fm else None
+    if not fm or fm.get("source_crc32") != crc32:
+        return False
+
+    scope = options.get("scope", "full")
+    if fm.get("content_scope", "full") != scope:
+        return False
+
+    if scope == "section":
+        # What's recorded is the heading that actually matched, which a
+        # looser query (different case, a substring) won't equal literally --
+        # so ask whether this query would still land on that heading.
+        wanted = options["section_title"].strip().lower()
+        if wanted not in fm.get("section_title", "").lower():
+            return False
+
+    if scope == "pages":
+        source_pages = fm.get("source_pages", "")
+        if not source_pages.isdigit():
+            return False
+        # Resolved against the page count recorded in the file rather than
+        # the PDF's current one -- they're the same document here, the CRC32
+        # matched -- which keeps an open-ended "5-" comparable without
+        # reopening the PDF.
+        try:
+            first, last = resolve_page_range(options["pages"], int(source_pages), warn=False)
+        except ScopeError:
+            return False
+        if fm.get("page_range") != f"{first}-{last}":
+            return False
+
+    return True
 
 
 def _add_page_markers(per_page_chunks, first_page=1):
@@ -1053,7 +1100,7 @@ def page_spec_label(first, last):
     return f"p{first}-{'end' if last is None else last}"
 
 
-def resolve_page_range(spec, page_count):
+def resolve_page_range(spec, page_count, warn=True):
     """Turn a parsed (first, last) into concrete 1-based inclusive bounds for
     a document of page_count pages. A range that starts past the end is an
     error rather than a silently empty conversion; one that merely *ends*
@@ -1066,7 +1113,7 @@ def resolve_page_range(spec, page_count):
         raise ScopeError(f"--pages starts at {first} but the document has {page_count} page(s)")
     if last is None:
         return first, page_count
-    if last > page_count:
+    if last > page_count and warn:
         print(f"--pages ends at {last}, past the document's {page_count} page(s); clamping",
               file=sys.stderr)
     return first, min(last, page_count)
@@ -1095,8 +1142,8 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
         out_path = default_output_path(pdf_path, options)
 
     crc32 = compute_crc32(pdf_path)
-    if not force and read_existing_crc32(out_path) == crc32:
-        return out_path, False  # unchanged since last run -- nothing to do
+    if not force and output_is_current(out_path, crc32, options):
+        return out_path, False  # same PDF, same scope -- nothing to do
 
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -1231,6 +1278,7 @@ def list_cache(folder, recursive=False):
         entries.append({
             "md_path": md_path,
             "pages": fm.get("source_pages", "?"),
+            "scope": describe_scope(fm),
             "status": status,
             "converted_at": fm.get("converted_at", "?"),
         })
@@ -1239,11 +1287,16 @@ def list_cache(folder, recursive=False):
         print(f"No converted (.md) files found in {folder}", file=sys.stderr)
         return entries
 
+    # Scope is reported per row because one PDF can legitimately have several
+    # outputs now -- a full conversion, an index, a section -- and without it
+    # they'd read as duplicates of each other.
     page_total = sum(int(e["pages"]) for e in entries if e["pages"].isdigit())
-    print(f"{'Pages':>6}  {'Status':<20}  {'Last read':<19}  Markdown file")
+    print(f"{'Pages':>6}  {'Scope':<22}  {'Status':<20}  {'Last read':<19}  Markdown file")
     for e in entries:
-        print(f"{e['pages']:>6}  {e['status']:<20}  {e['converted_at']:<19}  {e['md_path']}")
-    print(f"---\n{len(entries)} file(s), {page_total} page(s) total")
+        print(f"{e['pages']:>6}  {e['scope']:<22}  {e['status']:<20}  "
+              f"{e['converted_at']:<19}  {e['md_path']}")
+    print(f"---\n{len(entries)} output(s), {page_total} source page(s) "
+          f"(a PDF with several scopes is counted once per output)")
     return entries
 
 
@@ -1260,7 +1313,7 @@ def _convert_folder_shared_pool(tasks, force, jobs, use_ocr):
     for pdf_path, out_path in tasks:
         resolved_out = out_path or (os.path.splitext(pdf_path)[0] + ".md")
         crc32 = compute_crc32(pdf_path)
-        if not force and read_existing_crc32(resolved_out) == crc32:
+        if not force and output_is_current(resolved_out, crc32, {}):
             print(f"Up to date, skipped: {resolved_out}")
             continue
         page_count = fitz.open(pdf_path).page_count
