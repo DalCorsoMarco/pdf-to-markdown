@@ -959,6 +959,35 @@ def collect_headings(doc_out):
     return headings
 
 
+def compress_whitespace(text):
+    """Collapse runs of blank lines to a single blank line and strip trailing
+    spaces.
+
+    Structure-preserving by construction: only *trailing* whitespace goes, so
+    the Contents block's nested-bullet indentation and any leading alignment
+    inside a chunk are untouched, and a blank line is thinned rather than
+    removed, so nothing that separates two blocks disappears."""
+    compressed = []
+    for line in text.split("\n"):
+        line = line.rstrip()
+        if not line and compressed and not compressed[-1]:
+            continue
+        compressed.append(line)
+    return "\n".join(compressed)
+
+
+def compress_chunks(doc_out):
+    """compress_whitespace over every body chunk, dropping any that turn out
+    to hold nothing but whitespace.
+
+    Applied before the Contents block is built, never after: the line numbers
+    it reports are counted from these chunks, so compressing the finished
+    document instead would leave every one of them pointing a line or two
+    past where it should."""
+    compressed = [compress_whitespace(chunk) for chunk in doc_out]
+    return [chunk for chunk in compressed if chunk.strip()]
+
+
 def strip_page_markers(doc_out):
     return [chunk for chunk in doc_out if not PAGE_MARKER_RE.match(chunk)]
 
@@ -1513,6 +1542,7 @@ def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None
     options = options or {}
     scope = options.get("scope", "full")
     fields = content_fields(options, removed_margins)
+    doc_out = compress_chunks(doc_out)
     page_markers = options.get("page_markers", True)
     if not page_markers and scope in ("section", "pages", "split"):
         # These outputs carry no Contents block, so there's no page column

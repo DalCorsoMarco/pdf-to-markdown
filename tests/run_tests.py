@@ -22,7 +22,9 @@ SCRIPT = os.path.join(REPO, "scripts", "pdf_to_markdown.py")
 BASELINE_DIR = os.path.join(HERE, "baseline")
 
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(REPO, "scripts"))
 import make_fixtures  # noqa: E402
+import pdf_to_markdown  # noqa: E402
 
 # Front-matter fields that legitimately differ between two runs of the same
 # conversion: the timestamp, and the absolute path/checksum of a fixture
@@ -559,6 +561,25 @@ def test_page_markers_are_part_of_cache_identity(work):
     proc = run_ok(pdf, out)
     assert "Up to date" not in proc.stdout, proc.stdout
     assert "<!-- page 1 -->" in read(out)
+
+
+# --------------------------------------------------------------------------
+# Whitespace compression
+# --------------------------------------------------------------------------
+
+@test
+def test_compress_whitespace_thins_blank_runs_and_trailing_spaces(_work):
+    compress = pdf_to_markdown.compress_whitespace
+    assert compress("a   \n\n\n\nb") == "a\n\nb"
+    assert compress("| x | y |   \n|---|---|") == "| x | y |\n|---|---|"
+    # Leading indentation is structure, not slack.
+    assert compress("  - nested") == "  - nested"
+    assert compress("a\n\nb") == "a\n\nb"
+
+
+@test
+def test_compress_chunks_drops_empty_chunks(_work):
+    assert pdf_to_markdown.compress_chunks(["a", "   ", "", "b"]) == ["a", "b"]
 
 
 # --------------------------------------------------------------------------
