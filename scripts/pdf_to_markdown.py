@@ -55,10 +55,27 @@ exact same column/heading/table logic. If Tesseract isn't installed, those
 pages just come out empty and a one-line hint is printed -- pass --no-ocr to
 skip even trying.
 
+Converting a document is already free; *reading* the result is not, and on a
+long manual that's the whole remaining cost. So the output doesn't have to
+be the whole document: --toc-only writes just the index, --section pulls out
+one heading's content, --pages a page range, and --split a folder of one
+file per section. The intended sequence for a long PDF is index first, then
+one section -- a few KB instead of a few hundred. Every one of these is
+opt-in; with no options the output is byte-for-byte what it always was.
+
 Usage:
     python3 pdf_to_markdown.py <input.pdf> [output.md] [--force] [--jobs N] [--no-ocr]
     python3 pdf_to_markdown.py <folder> [output_folder] [--recursive] [--force] [--jobs N] [--no-ocr]
+    python3 pdf_to_markdown.py <input.pdf> --toc-only
+    python3 pdf_to_markdown.py <input.pdf> --section "<heading>" [--no-subsections]
+    python3 pdf_to_markdown.py <input.pdf> --pages N | N-M | N- [--fast-stats]
+    python3 pdf_to_markdown.py <input.pdf> [output_folder] --split [--split-level N]
     python3 pdf_to_markdown.py --list-cache <folder> [--recursive]
+
+Any conversion also takes --strip-running-heads (drop repeated headers and
+footers) and --no-page-markers (omit the <!-- page N --> comments). Both
+change the body, so both are recorded in the front matter and both count as
+part of what makes an existing output up to date -- see output_is_current.
 
 Single-file mode: if output.md is omitted, it is written next to the input
 PDF using the same base name (e.g. manual.pdf -> manual.md).
@@ -77,8 +94,10 @@ is visible rather than silent.
 
 --list-cache <folder> [--recursive]: reports every .md in <folder> that
 carries this script's front matter (see build_document) -- its source PDF,
-page count, and conversion timestamp -- plus whether it's still up to date
-with that PDF's current CRC32. Pure lookup, no conversion happens.
+page count, scope, and conversion timestamp -- plus whether it's still up to
+date with that PDF's current CRC32. Pure lookup, no conversion happens. The
+scope column matters because one PDF can now have several outputs (a full
+conversion, an index, a section); without it they'd read as duplicates.
 
 --jobs N (default 1, i.e. single-process/sequential): splits work across N
 worker processes instead of handling it one piece at a time. Real

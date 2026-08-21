@@ -126,6 +126,13 @@ every page converts faster than this.
 > - **A folder of many PDFs converts even faster per document**, since one
 >   shared worker pool serves every file's pages at once (`--jobs N` in
 >   folder mode) — see [Usage](#usage) below.
+> - **The scoping options below are not measured here yet.** `--toc-only`,
+>   `--section` and `--pages` cut the *output*, which is what a model then
+>   pays to read — a different cost from the one this table measures, and
+>   one that depends entirely on the document. The table will get a row for
+>   it once it's been measured the same way as the rest, with real numbers.
+>   Until then, treat "an index instead of 300 pages" as obviously smaller
+>   rather than as a figure this project has published.
 
 ## Features
 
@@ -159,13 +166,30 @@ every page converts faster than this.
   same page information throughout, via an invisible `<!-- page N -->`
   marker before each page's content — any paragraph or table, not just
   headings, can be traced back to its source page.
+- **Convert a part, not the whole document** — the conversion is free, but
+  *reading* the result isn't, and on a long manual that's the only cost
+  left. `--toc-only` writes just the index (front matter + Contents, no
+  body), `--section "<heading>"` writes one heading and everything under
+  it, `--pages 40-52` writes a page range, and `--split` writes a folder of
+  one file per section with a linking `index.md`. The intended sequence for
+  a long PDF is index first, then the one section it points to. All opt-in:
+  with no options the output is byte-for-byte what it always was.
+- **Optional noise removal** — `--strip-running-heads` drops headers and
+  footers that repeat in the page margins (detected by position and
+  frequency, never by content; never applied to a line that reads as a
+  heading, and inert below 5 pages), and `--no-page-markers` omits the
+  `<!-- page N -->` comments while the Contents block keeps reporting each
+  heading's source page.
 - **Built-in memory** — every output's front matter records the source
-  PDF's CRC32 checksum and page count. Re-running the script on an
-  unchanged PDF is an instant no-op instead of redoing the work; `--force`
-  overrides this. `--list-cache` (or `/pdf-to-markdown:list-cache`) reads
-  that memory back — every already-converted file in a folder, its page
-  count, last-read date, and whether it's still up to date — without
-  converting anything.
+  PDF's CRC32 checksum, page count, and what the file actually holds
+  (`content_scope`, and the section title or page range where that
+  applies). Re-running the script on an unchanged PDF with the same scope
+  is an instant no-op instead of redoing the work; a *different* scope
+  reconverts, so an index is never mistaken for a full conversion.
+  `--force` overrides this. `--list-cache` (or
+  `/pdf-to-markdown:list-cache`) reads that memory back — every
+  already-converted file in a folder, its page count, scope, last-read
+  date, and whether it's still up to date — without converting anything.
 - **Single file or whole folders**, optionally recursive, with per-file
   failure isolation (one bad PDF doesn't stop a batch).
 - **Multi-process speedup** (`--jobs N`) for long documents — splits a
@@ -343,24 +367,78 @@ staying silent until the whole run finishes. Useful both at a terminal and
 when Claude is the one running it: it (and you) can see the run is
 actually progressing on a large batch, not just hanging.
 
+**Just the index of a long document:**
+```bash
+python3 scripts/pdf_to_markdown.py manual.pdf --toc-only
+```
+Writes `manual.toc.md` — front matter plus the Contents block, no body.
+The line numbers in it are the ones the *full* conversion uses, so an index
+read now still addresses a conversion produced later.
+
+**Just one section:**
+```bash
+python3 scripts/pdf_to_markdown.py manual.pdf --section "Maintenance Schedule"
+```
+Writes `manual.maintenance-schedule.md` — that heading and everything under
+it. The title is matched exactly first, then case-insensitively, then as a
+substring; a title matching nothing or several headings exits `2` and
+prints the candidates instead of converting the wrong one.
+
+**Just a page range, or one file per section:**
+```bash
+python3 scripts/pdf_to_markdown.py manual.pdf --pages 40-52
+python3 scripts/pdf_to_markdown.py manual.pdf --split
+```
+`--pages` writes `manual.p40-52.md` (1-based, inclusive, matching the
+`<!-- page N -->` markers). `--split` writes a `manual/` folder: an
+`index.md` linking to one file per section, each entry carrying the line it
+starts on in that file.
+
 **What's already been converted:**
 ```bash
 python3 scripts/pdf_to_markdown.py --list-cache folder/ [--recursive]
 ```
 Reports every `.md` in `folder/` that has this script's front matter —
-page count, last-read (conversion) date, and whether it's still up to date
-with its source PDF (`up to date`, `stale (PDF changed)`, or `source PDF
-missing`) — without converting anything. As a skill, this is also exposed
-as `/pdf-to-markdown:list-cache <folder>`.
+page count, scope, last-read (conversion) date, and whether it's still up
+to date with its source PDF (`up to date`, `stale (PDF changed)`, or
+`source PDF missing`) — without converting anything. As a skill, this is
+also exposed as `/pdf-to-markdown:list-cache <folder>`.
 
 ### Flags
 
 | Flag | Effect |
 |---|---|
-| `--force` | Reconvert even if the PDF's CRC32 already matches the existing `.md` |
+| `--force` | Reconvert even if the PDF's CRC32 and scope already match the existing `.md` |
 | `--jobs N` | Split a PDF's pages across N worker processes (default: 1, sequential) |
 | `--no-ocr` | Skip the OCR fallback entirely, even for pages with no text layer |
 | `--list-cache` | List already-converted files instead of converting (see above) |
+| `--toc-only` | Write only the Contents block — an index of a long document |
+| `--section "<heading>"` | Write only that heading and everything under it |
+| `--no-subsections` | With `--section`: stop at the next heading of any level |
+| `--pages N` / `N-M` / `N-` | Write only those pages (1-based, inclusive) |
+| `--fast-stats` | With `--pages`: measure font statistics on the requested pages only — faster, but heading levels may differ from a full conversion |
+| `--split` | Write a folder of one file per section, plus a linking `index.md` |
+| `--split-level N` | With `--split`: cut on headings down to level N (default 1) |
+| `--strip-running-heads` | Drop headers/footers repeated in the page margins |
+| `--no-page-markers` | Omit the `<!-- page N -->` comments from the body |
+
+`--toc-only`, `--section`, `--pages` and `--split` are mutually exclusive —
+each names a different thing to write. The first two are also exposed as
+slash commands: `/pdf-to-markdown:toc <pdf>` and
+`/pdf-to-markdown:section <pdf> "<heading>"`.
+
+### Tests
+
+```bash
+python3 tests/run_tests.py
+```
+Plain asserts, no test framework, no dependency beyond the PyMuPDF the
+script already needs. Fixture PDFs are generated by
+`tests/make_fixtures.py` into a temp directory rather than committed as
+binaries. The load-bearing one is the regression test: the plain
+`pdf_to_markdown.py input.pdf` invocation is compared against a committed
+baseline, so the scoping options can't quietly change what a default
+conversion produces.
 
 ## Output format
 

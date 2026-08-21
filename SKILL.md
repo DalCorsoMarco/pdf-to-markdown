@@ -1,6 +1,6 @@
 ---
 name: pdf-to-markdown
-description: Converts visually rich, multi-column PDFs (manuals, sourcebooks, structured reference documents, and similar layouts) into a single clean Markdown file, using ONLY a deterministic Python script plus local OCR for scanned pages -- no model reasoning, no reading pages as images, no token cost beyond running the command. IMPORTANT: use this proactively any time you are about to read a PDF file with the Read tool for a document that plausibly matches this style (multi-column layout with headings and reference tables, or a scanned manual), even if the user only asked a question about the PDF's contents rather than asking for a conversion by name -- reading a PDF directly renders every page as an image and burns far more tokens than running this script once and reading the resulting text file. Check first whether a same-named .md file already sits next to the PDF from a previous run before reconverting. Text only: images in the source PDF are never embedded or referenced in the output -- pages with no real text layer (scanned pages) are OCR'd locally via Tesseract instead. If the user instead wants images preserved, or wants the best possible fidelity on a document too irregular for a heuristic script (very unusual layouts, sidebars, non-standard templates), fall back to reading the PDF's pages directly and transcribing it by hand instead of relying on this skill's script.
+description: Converts visually rich, multi-column PDFs (manuals, sourcebooks, structured reference documents, and similar layouts) into a single clean Markdown file, using ONLY a deterministic Python script plus local OCR for scanned pages -- no model reasoning, no reading pages as images, no token cost beyond running the command. IMPORTANT: use this proactively any time you are about to read a PDF file with the Read tool for a document that plausibly matches this style (multi-column layout with headings and reference tables, or a scanned manual), even if the user only asked a question about the PDF's contents rather than asking for a conversion by name -- reading a PDF directly renders every page as an image and burns far more tokens than running this script once and reading the resulting text file. Check first whether a same-named .md file already sits next to the PDF from a previous run before reconverting. For long documents the conversion does not have to be all-or-nothing: --toc-only writes just the index, and --section "<heading>" or --pages N-M writes just the part that was asked about, so a question about one section of a 300-page manual costs a few KB instead of the whole document -- read the index first, then convert the section it points to. Text only: images in the source PDF are never embedded or referenced in the output -- pages with no real text layer (scanned pages) are OCR'd locally via Tesseract instead. If the user instead wants images preserved, or wants the best possible fidelity on a document too irregular for a heuristic script (very unusual layouts, sidebars, non-standard templates), fall back to reading the PDF's pages directly and transcribing it by hand instead of relying on this skill's script.
 ---
 
 # PDF to Markdown (script-only, zero token cost)
@@ -57,6 +57,27 @@ python3 scripts/pdf_to_markdown.py <input.pdf> [output.md] [--force] [--jobs N] 
 If `output.md` is omitted, the script writes it next to the input PDF with
 the same base name (`manual.pdf` -> `manual.md`).
 
+**Options that narrow what gets written** (all opt-in; with none of them the
+output is exactly what it has always been):
+
+| Flag | Effect | Default output name |
+|---|---|---|
+| `--toc-only` | Front matter + Contents block, no body | `manual.toc.md` |
+| `--section "<heading>"` | That heading and everything under it | `manual.<slug>.md` |
+| `--no-subsections` | With `--section`: stop at the next heading of any level | — |
+| `--pages N` / `N-M` / `N-` | Only those pages, 1-based and inclusive | `manual.p5-12.md` |
+| `--fast-stats` | With `--pages`: measure font stats on the requested pages only | — |
+| `--split` | A folder: `index.md` plus one file per section | `manual/` |
+| `--split-level N` | With `--split`: also cut on `##` headings (N=2) | — |
+| `--strip-running-heads` | Drop headers/footers repeated in the page margins | — |
+| `--no-page-markers` | Omit the `<!-- page N -->` comments | — |
+
+Errors are loud rather than empty: a `--section` title that matches nothing
+or several headings exits `2` and lists the candidates, `--toc-only` on a
+document with no headings exits non-zero instead of writing an empty index,
+and `--pages` past the end of the document is an error, not a silent
+truncation.
+
 **A whole folder of PDFs:**
 ```bash
 python3 scripts/pdf_to_markdown.py <folder> [output_folder] [--recursive] [--force] [--jobs N] [--no-ocr]
@@ -73,6 +94,44 @@ Either way, that's the right default unless the user asks for the output
 somewhere else -- just run the command and report the path(s), there's
 nothing else to do.
 
+## Long documents: index first, then one section
+
+Converting a PDF costs nothing. *Reading* the result does, and on a long
+manual that's the entire remaining cost -- a 300-page conversion is a few
+hundred KB, and it lands in context in full every time it's read.
+
+**For a PDF over roughly 30 pages, don't convert and read the whole thing
+when the question is about one part of it.** Work in two steps:
+
+1. Run with `--toc-only` and read the index (a few KB):
+   ```bash
+   python3 scripts/pdf_to_markdown.py manual.pdf --toc-only
+   ```
+   That writes `manual.toc.md`: front matter plus the Contents block, no
+   body. The line numbers in it are the ones the *full* conversion uses, so
+   the index stays valid for anything converted afterwards.
+
+2. Pick the heading that matters and convert only it:
+   ```bash
+   python3 scripts/pdf_to_markdown.py manual.pdf --section "Maintenance Schedule"
+   ```
+   That writes `manual.maintenance-schedule.md` -- that heading and
+   everything under it. Read that instead of the whole document.
+
+Convert the whole document when the request really is document-wide (an
+overall summary, a search across everything, a full review), or when the
+document is short enough that the two-step approach costs more round trips
+than it saves.
+
+When the headings aren't clean enough to name -- or there are none --
+`--pages 40-52` does the same job by page number, and `--split` prepares the
+whole tree in one pass (an `index.md` linking to one file per section) when
+you expect to come back to several parts of the same document.
+
+Requesting a heading that doesn't exist, or one whose name is ambiguous,
+exits non-zero and prints the available titles rather than converting the
+wrong thing -- read that list and try again with a title from it.
+
 ## The skill's memory: front matter + CRC32
 
 Every `.md` this script writes opens with a small front-matter block:
@@ -88,8 +147,13 @@ converted_at: 2026-07-29T21:33:03
 
 That CRC32 is a checksum of the source PDF's actual bytes -- this is the
 skill's memory of "have I already converted this file, and is it still the
-same file." Every run recomputes the current PDF's CRC32 and compares it
-against what's recorded:
+same file." A conversion that used any of the narrowing options above also
+records *what* it wrote (`content_scope`, plus `page_range`,
+`section_title`, `page_markers` or `removed_running_heads` as applicable),
+and the skip only happens when the scope matches too -- an index never
+counts as an up-to-date answer to a request for the full conversion. Every
+run recomputes the current PDF's CRC32 and compares it against what's
+recorded:
 
 - **Same CRC32** -> the PDF hasn't changed since the last conversion. The
   script skips the rework entirely and just reports the existing path.
@@ -113,9 +177,12 @@ python3 scripts/pdf_to_markdown.py --list-cache <folder> [--recursive]
 ```
 
 Reports every `.md` in `<folder>` with this front matter -- page count,
-last-read (conversion) date, and whether it's still `up to date`, `stale
-(PDF changed)`, or has its `source PDF missing` -- pure lookup, zero
+scope, last-read (conversion) date, and whether it's still `up to date`,
+`stale (PDF changed)`, or has its `source PDF missing` -- pure lookup, zero
 conversion work. Also exposed as the `/pdf-to-markdown:list-cache` command.
+The scope column is what tells `manual.md`, `manual.toc.md` and
+`manual.specifications.md` apart; they all report the same source PDF and
+the same checksum.
 
 ## Progress output
 
@@ -156,6 +223,11 @@ question about one section. Read the Contents block first (it's tiny), find
 the heading you need, and jump straight to it with the Read tool's `offset`
 parameter (e.g. `offset: 24` to land right on "Specifications") instead of
 reading the whole file from the top.
+
+`--toc-only` writes that block *without* the body, for when even opening the
+full conversion is more than the question needs -- see "Long documents"
+above. Its line numbers are deliberately the full conversion's, not its own,
+so an index and a conversion of the same PDF always agree.
 
 ## Scanned pages: automatic OCR fallback
 

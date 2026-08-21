@@ -15,7 +15,12 @@ Add `--recursive` to the command above if the user's request implies
 subfolders too (e.g. "$folder" mentions a top-level library folder, or the
 user says "everything in and under").
 
-Report the result as a short table or list: source file, page count, last
-read (conversion) date, and status (`up to date`, `stale (PDF changed)`, or
-`source PDF missing`). If nothing is cached yet, say so plainly instead of
-inventing rows.
+Report the result as a short table or list: source file, page count, scope,
+last read (conversion) date, and status (`up to date`, `stale (PDF
+changed)`, or `source PDF missing`). If nothing is cached yet, say so
+plainly instead of inventing rows.
+
+Keep the scope column — one PDF can have several outputs (`full`,
+`toc-only`, `pages 5-12`, `section: <title>`), and they all report the same
+source PDF and checksum. Dropping that column makes them look like
+duplicates of each other.
