@@ -274,6 +274,76 @@ def test_ambiguous_section_refuses_to_guess(work):
     assert "be more specific" in proc.stderr, proc.stderr
 
 
+# --------------------------------------------------------------------------
+# --pages
+# --------------------------------------------------------------------------
+
+@test
+def test_pages_extracts_only_the_requested_range(work):
+    pdf = os.path.join(work, "simple.pdf")
+    run_ok(pdf, "--pages", "2")
+    out = read(os.path.join(work, "simple.p2.md"))
+    assert "content_scope: pages" in out, out
+    assert "page_range: 2-2" in out, out
+    assert "## Specifications" in out
+    assert "## Overview" not in out
+    assert "# Appendix" not in out
+
+
+@test
+def test_pages_keeps_real_page_numbers(work):
+    run_ok(os.path.join(work, "simple.pdf"), "--pages", "2-3")
+    out = read(os.path.join(work, "simple.p2-3.md"))
+    assert "<!-- page 2 -->" in out and "<!-- page 3 -->" in out, out
+    assert "<!-- page 1 -->" not in out, "renumbered the slice from 1"
+
+
+@test
+def test_pages_matches_the_full_conversion_content(work):
+    """A page range must produce the same markdown for those pages as a full
+    conversion does -- same heading levels, same tables, same wording."""
+    pdf = os.path.join(work, "simple.pdf")
+    full_path = os.path.join(work, "full.md")
+    run_ok(pdf, full_path)
+    run_ok(pdf, "--pages", "2")
+
+    sliced = content_chunks(read(os.path.join(work, "simple.p2.md")))
+    full_body = body_of(read(full_path))
+    page_two = full_body.split("<!-- page 2 -->")[1].split("<!-- page 3 -->")[0]
+    expected = [c for c in page_two.strip("\n").split("\n\n") if c]
+    assert sliced == expected, f"\n--- sliced ---\n{sliced}\n--- expected ---\n{expected}"
+
+
+@test
+def test_pages_open_ended_runs_to_the_end(work):
+    run_ok(os.path.join(work, "simple.pdf"), "--pages", "2-")
+    out = read(os.path.join(work, "simple.p2-end.md"))
+    assert "page_range: 2-3" in out, out
+    assert "# Appendix" in out
+
+
+@test
+def test_pages_past_the_end_is_an_error_not_an_empty_file(work):
+    proc = run(os.path.join(work, "simple.pdf"), "--pages", "99")
+    assert proc.returncode == 2, proc.returncode
+    assert "has 3 page(s)" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(work, "simple.p99.md"))
+
+
+@test
+def test_malformed_page_spec_is_rejected(work):
+    proc = run(os.path.join(work, "simple.pdf"), "--pages", "abc")
+    assert proc.returncode == 1, proc.returncode
+    assert "--pages expects" in proc.stderr, proc.stderr
+
+
+@test
+def test_scope_flags_are_mutually_exclusive(work):
+    proc = run(os.path.join(work, "simple.pdf"), "--toc-only", "--pages", "1")
+    assert proc.returncode == 1, proc.returncode
+    assert "mutually exclusive" in proc.stderr, proc.stderr
+
+
 @test
 def test_unknown_option_is_rejected(work):
     proc = run(os.path.join(work, "simple.pdf"), "--nope")

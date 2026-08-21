@@ -594,13 +594,17 @@ def _extract_page_range_worker(args):
     return [(extract_lines_or_ocr(doc[i], use_ocr), doc[i].rect.width) for i in range(start, end)]
 
 
-def _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=True):
-    chunk_size = math.ceil(page_count / jobs)
+def _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=True, first=0, last=None):
+    """Extract pages [first, last) -- the whole document by default -- across
+    `jobs` worker processes. first/last are 0-based indices."""
+    last = page_count if last is None else last
+    span = last - first
+    chunk_size = math.ceil(span / jobs)
     ranges = [
-        (pdf_path, start, min(start + chunk_size, page_count), use_ocr)
-        for start in range(0, page_count, chunk_size)
+        (pdf_path, start, min(start + chunk_size, last), use_ocr)
+        for start in range(first, last, chunk_size)
     ]
-    print(f"Extracting {page_count} page(s) across {len(ranges)} worker(s)...")
+    print(f"Extracting {span} page(s) across {len(ranges)} worker(s)...")
     futures = {ex.submit(_extract_page_range_worker, r): r for r in ranges}
     chunks = []
     done_pages = 0
@@ -608,7 +612,7 @@ def _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=True):
         _, start, end, _ = futures[fut]
         chunks.append((start, fut.result()))
         done_pages += end - start
-        print(f"  extracted pages {start + 1}-{end} ({done_pages}/{page_count} done)")
+        print(f"  extracted pages {start + 1}-{end} ({done_pages}/{span} done)")
     chunks.sort(key=lambda sc: sc[0])  # completion order != page order
     return [line for _, chunk in chunks for line in chunk]
 
@@ -738,16 +742,20 @@ def read_existing_crc32(md_path):
     return fm.get("source_crc32") if fm else None
 
 
-def _add_page_markers(per_page_chunks):
+def _add_page_markers(per_page_chunks, first_page=1):
     """per_page_chunks: list of lists, one per source PDF page, in page
     order. Interleaves a `<!-- page N -->` marker before each page's first
     chunk, so page provenance survives into the flattened body text -- not
     just for headings picked up below, but for any paragraph or table row:
     scanning back from it to the nearest marker gives its source page.
     Pages with no extracted content (extraction/OCR came up empty) get no
-    marker, since there's nothing on that page to attribute."""
+    marker, since there's nothing on that page to attribute.
+
+    first_page is the source page number of per_page_chunks[0], so a --pages
+    slice keeps reporting real PDF page numbers rather than renumbering from
+    1 and quietly lying about where its content came from."""
     doc_out = []
-    for page_num, chunks in enumerate(per_page_chunks, start=1):
+    for page_num, chunks in enumerate(per_page_chunks, start=first_page):
         if not chunks:
             continue
         doc_out.append(f"<!-- page {page_num} -->")
@@ -957,23 +965,32 @@ def slice_section(doc_out, section_title, include_subsections=True):
     return chunks, start_line, end_line, title
 
 
+def build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields):
+    """Front matter + a slice of the body, with no Contents block.
+
+    A scoped output is already narrowed to one named section or page range,
+    and its front matter says exactly which. Adding a second, file-local line
+    numbering next to `section_source_lines` / `page_range` would only raise
+    the question of which document a given line number addresses -- the one
+    thing --toc-only's numbering is careful to answer."""
+    base = _base_fields(pdf_path, crc32, page_count)
+    return _front_matter(base + scope_fields) + "\n\n" + "\n\n".join(chunks) + "\n"
+
+
 def build_section_document(doc_out, pdf_path, crc32, page_count, section_title,
                            include_subsections=True):
-    """Front matter + one section's chunks. No Contents block: the file is a
-    single named section already, and a second numbering scheme sitting next
-    to `section_source_lines` would only be ambiguous about which document
-    its line numbers address."""
     chunks, start_line, end_line, title = slice_section(
         doc_out, section_title, include_subsections=include_subsections
     )
-    base = _base_fields(pdf_path, crc32, page_count)
-    offset = _body_offset(len(base), len(collect_headings(doc_out)))
+    offset = _body_offset(len(_base_fields(pdf_path, crc32, page_count)), len(collect_headings(doc_out)))
     scope_fields = [
         "content_scope: section",
         f"section_title: {title}",
+        # Where this slice sits in the full conversion, so a reader knows
+        # which part of the document they have -- and which part they don't.
         f"section_source_lines: {start_line + offset}-{end_line + offset}",
     ]
-    return _front_matter(base + scope_fields) + "\n\n" + "\n\n".join(chunks) + "\n"
+    return build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields)
 
 
 def build_toc_only_document(doc_out, pdf_path, crc32, page_count):
@@ -1006,6 +1023,55 @@ def _compute_global_stats(page_data):
     return body_size, size_to_level
 
 
+PAGE_SPEC_RE = re.compile(r"^(\d+)(?:(-)(\d+)?)?$")
+
+
+def parse_page_spec(spec):
+    """Parse a --pages argument into (first, last), 1-based and inclusive:
+    "5" is a single page, "5-12" a closed range, "5-" page 5 to the end
+    (last is None). The numbering matches the `<!-- page N -->` markers in
+    the output, not a 0-based index."""
+    m = PAGE_SPEC_RE.match(spec.strip())
+    if not m:
+        raise ValueError(f"--pages expects N, N-M or N- (got {spec!r})")
+    first = int(m.group(1))
+    if first < 1:
+        raise ValueError("--pages is 1-based; there is no page 0")
+    if m.group(2) is None:
+        return first, first
+    last = int(m.group(3)) if m.group(3) else None
+    if last is not None and last < first:
+        raise ValueError(f"--pages range runs backwards ({first}-{last})")
+    return first, last
+
+
+def page_spec_label(first, last):
+    """Filename fragment for a page range, before it's resolved against the
+    document -- "5", "5-12", "5-end"."""
+    if last == first:
+        return f"p{first}"
+    return f"p{first}-{'end' if last is None else last}"
+
+
+def resolve_page_range(spec, page_count):
+    """Turn a parsed (first, last) into concrete 1-based inclusive bounds for
+    a document of page_count pages. A range that starts past the end is an
+    error rather than a silently empty conversion; one that merely *ends*
+    past it is clamped, since "pages 40 to the end" is a reasonable thing to
+    ask of a shorter document than you thought."""
+    if spec is None:
+        return 1, page_count
+    first, last = spec
+    if first > page_count:
+        raise ScopeError(f"--pages starts at {first} but the document has {page_count} page(s)")
+    if last is None:
+        return first, page_count
+    if last > page_count:
+        print(f"--pages ends at {last}, past the document's {page_count} page(s); clamping",
+              file=sys.stderr)
+    return first, min(last, page_count)
+
+
 def scope_suffix(options):
     """Filename suffix that keeps a scoped output from overwriting (or being
     mistaken for) the full conversion's plain <name>.md."""
@@ -1014,6 +1080,8 @@ def scope_suffix(options):
         return ".toc"
     if scope == "section":
         return "." + slugify(options["section_title"])
+    if scope == "pages":
+        return "." + page_spec_label(*options["pages"])
     return ""
 
 
@@ -1034,7 +1102,20 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
     page_count = len(doc)
     print(f"Reading {pdf_path} ({page_count} page(s))...")
 
-    parallel = jobs > 1 and page_count > 1
+    first_page, last_page = resolve_page_range(options.get("pages"), page_count)
+    # Heading tiers are decided from the font sizes used across the *whole*
+    # document (see _compute_global_stats). Extracting only the requested
+    # pages would compute those thresholds from that sample instead, so the
+    # same page could come out with different heading levels depending on
+    # what else was converted alongside it. Coherence wins by default; the
+    # cost is extraction (and OCR) of pages that get thrown away, which
+    # --fast-stats trades back for speed, explicitly.
+    fast_stats = options.get("fast_stats", False)
+    extract_first = first_page - 1 if fast_stats else 0
+    extract_last = last_page if fast_stats else page_count
+    extract_span = extract_last - extract_first
+
+    parallel = jobs > 1 and extract_span > 1
     if parallel:
         # One pool serves both the extract and convert phases below, instead
         # of spinning up and tearing down a separate ProcessPoolExecutor for
@@ -1042,39 +1123,50 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
         # Re-opens the PDF once per worker process instead of reusing `doc` --
         # fitz page/document objects aren't picklable, so each worker gets its
         # own handle onto its slice of pages.
-        jobs = max(1, min(jobs, page_count))
+        jobs = max(1, min(jobs, extract_span))
         with ProcessPoolExecutor(max_workers=jobs) as ex:
-            page_data = _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=use_ocr)
-            _warn_if_ocr_unavailable(pdf_path, page_count, use_ocr, page_data)
+            page_data = _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=use_ocr,
+                                              first=extract_first, last=extract_last)
+            _warn_if_ocr_unavailable(pdf_path, extract_span, use_ocr, page_data)
             body_size, size_to_level = _compute_global_stats(page_data)
-            per_page_chunks = _convert_all_parallel(ex, page_data, size_to_level, body_size)
+            selected = page_data[first_page - 1 - extract_first:last_page - extract_first]
+            per_page_chunks = _convert_all_parallel(ex, selected, size_to_level, body_size)
     else:
-        print(f"Extracting {page_count} page(s)...")
+        print(f"Extracting {extract_span} page(s)...")
         page_data = []
-        for i, page in enumerate(doc):
+        for i in range(extract_first, extract_last):
+            page = doc[i]
             page_data.append((extract_lines_or_ocr(page, use_ocr), page.rect.width))
             print(f"  extracted page {i + 1}/{page_count}")
-        _warn_if_ocr_unavailable(pdf_path, page_count, use_ocr, page_data)
+        _warn_if_ocr_unavailable(pdf_path, extract_span, use_ocr, page_data)
         body_size, size_to_level = _compute_global_stats(page_data)
-        print(f"Converting {page_count} page(s)...")
+        selected = page_data[first_page - 1 - extract_first:last_page - extract_first]
+        print(f"Converting {len(selected)} page(s)...")
         per_page_chunks = []
-        milestone = max(1, page_count // 10)
-        for i, (lines, width) in enumerate(page_data):
+        milestone = max(1, len(selected) // 10)
+        for i, (lines, width) in enumerate(selected):
             per_page_chunks.append(convert_lines_to_markdown(lines, width, size_to_level, body_size))
-            if (i + 1) % milestone == 0 or i + 1 == page_count:
-                print(f"  converted {i + 1}/{page_count} pages")
+            if (i + 1) % milestone == 0 or i + 1 == len(selected):
+                print(f"  converted {i + 1}/{len(selected)} pages")
 
-    doc_out = _add_page_markers(per_page_chunks)
+    doc_out = _add_page_markers(per_page_chunks, first_page=first_page)
 
-    _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options)
+    _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options,
+                    page_range=(first_page, last_page))
     return out_path, True
 
 
-def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None):
+def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None, page_range=None):
     options = options or {}
     scope = options.get("scope", "full")
     if scope == "toc-only":
         markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count)
+    elif scope == "pages":
+        first, last = page_range
+        markdown = build_scoped_document(
+            doc_out, pdf_path, crc32, page_count,
+            ["content_scope: pages", f"page_range: {first}-{last}"],
+        )
     elif scope == "section":
         markdown = build_section_document(
             doc_out, pdf_path, crc32, page_count,
@@ -1237,8 +1329,9 @@ def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, u
 
 
 BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only",
-              "--no-subsections")
-VALUE_FLAGS = ("--jobs", "--section")
+              "--no-subsections", "--fast-stats")
+VALUE_FLAGS = ("--jobs", "--section", "--pages")
+SCOPE_FLAGS = ("--toc-only", "--section", "--pages")  # mutually exclusive
 
 USAGE = (
     "Usage:\n"
@@ -1263,6 +1356,13 @@ USAGE = (
     "                 or unmatched title exits 2 and lists the candidates rather\n"
     "                 than guessing. --no-subsections stops at the next heading\n"
     "                 of any level instead of keeping nested ones)\n"
+    "  Page range:   pdf_to_markdown.py <input.pdf> --pages N | N-M | N- [--fast-stats]\n"
+    "                (writes <name>.pN-M.md holding only those pages, 1-based\n"
+    "                 and inclusive, matching the <!-- page N --> markers. Font\n"
+    "                 statistics are still measured over the whole document so\n"
+    "                 heading levels match a full conversion; --fast-stats\n"
+    "                 measures them over the requested pages only -- faster,\n"
+    "                 especially with OCR, but the levels can differ)\n"
     "  List cache:   pdf_to_markdown.py --list-cache <folder> [--recursive]\n"
     "                (reports every already-converted .md in <folder> --\n"
     "                 source PDF page count, last-read date, and whether\n"
@@ -1312,16 +1412,25 @@ def main():
             print("--jobs requires an integer, e.g. --jobs 4", file=sys.stderr)
             sys.exit(1)
 
-    options = {}
-    if flags["--toc-only"] and "--section" in flags:
-        print("--toc-only and --section are mutually exclusive", file=sys.stderr)
+    requested_scopes = [name for name in SCOPE_FLAGS if flags.get(name)]
+    if len(requested_scopes) > 1:
+        print(f"{' and '.join(requested_scopes)} are mutually exclusive", file=sys.stderr)
         sys.exit(1)
+
+    options = {"fast_stats": flags["--fast-stats"]}
     if flags["--toc-only"]:
         options["scope"] = "toc-only"
     if "--section" in flags:
         options["scope"] = "section"
         options["section_title"] = flags["--section"]
         options["subsections"] = not flags["--no-subsections"]
+    if "--pages" in flags:
+        options["scope"] = "pages"
+        try:
+            options["pages"] = parse_page_spec(flags["--pages"])
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
 
     if flags["--list-cache"]:
         if len(positional) != 1:
