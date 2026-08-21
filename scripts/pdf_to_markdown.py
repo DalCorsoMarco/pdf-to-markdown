@@ -779,6 +779,9 @@ def output_is_current(md_path, crc32, options):
     if (fm.get("removed_running_heads") is not None) != options.get("strip_running_heads", False):
         return False
 
+    if scope == "split" and fm.get("split_level") != str(options.get("split_level", 1)):
+        return False
+
     if scope == "pages":
         source_pages = fm.get("source_pages", "")
         if not source_pages.isdigit():
@@ -1113,10 +1116,19 @@ def slice_section(doc_out, section_title, include_subsections=True):
                 break
         selected.append((line_no, chunk))
 
-    # A page marker sitting right before the heading that ended the section
-    # belongs to the *next* section's first page, not to this one: keeping it
-    # would leave a marker with no content under it and overstate the slice's
-    # page range by one.
+    chunks, start_line, end_line = _finish_slice(selected, start_page)
+    return chunks, start_line, end_line, title
+
+
+def _finish_slice(selected, start_page):
+    """Turn a run of (line_no, chunk) pairs into a self-contained slice.
+
+    Two corrections, both about page provenance at the edges. A trailing page
+    marker belongs to whatever follows the slice, not to it -- keeping it
+    would leave a marker with no content under it and overstate the slice's
+    page range by one. And the marker that established the slice's *first*
+    page sits above its first chunk, outside the cut, so it is re-emitted at
+    the top."""
     while len(selected) > 1 and PAGE_MARKER_RE.match(selected[-1][1]):
         selected.pop()
 
@@ -1127,7 +1139,7 @@ def slice_section(doc_out, section_title, include_subsections=True):
     if start_page is not None and not PAGE_MARKER_RE.match(chunks[0]):
         chunks.insert(0, f"<!-- page {start_page} -->")
 
-    return chunks, start_line, end_line, title
+    return chunks, start_line, end_line
 
 
 def build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields, content_fields=()):
@@ -1157,6 +1169,113 @@ def build_section_document(doc_out, pdf_path, crc32, page_count, section_title,
         f"section_source_lines: {start_line + offset}-{end_line + offset}",
     ]
     return build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields, content_fields)
+
+
+SPLIT_INDEX_NAME = "index.md"
+
+
+def split_sections(doc_out, split_level):
+    """Cut the body at every heading of `split_level` or shallower. Returns
+    (preamble_chunks, [(title, chunks, pages), ...]).
+
+    The cut follows the document's own structure rather than a size or token
+    budget: splitting every N tokens would land in the middle of a table or a
+    paragraph, and a piece that starts mid-sentence is worse than a large one
+    that doesn't."""
+    boundaries = [index for index, level, _text in _heading_chunks(doc_out) if level <= split_level]
+    if not boundaries:
+        return list(doc_out), []
+
+    pieces = []
+    for position, start_index in enumerate(boundaries):
+        end_index = boundaries[position + 1] if position + 1 < len(boundaries) else len(doc_out)
+        selected = []
+        start_page = None
+        pages = set()
+        title = None
+        for index, chunk, line_no, page in _walk_chunks(doc_out):
+            if index < start_index:
+                start_page = page
+                continue
+            if index >= end_index:
+                break
+            if title is None:
+                title = HEADING_RE.match(chunk).group(2)
+            if page is not None:
+                pages.add(page)
+            selected.append((line_no, chunk))
+        chunks, _start_line, _end_line = _finish_slice(selected, start_page)
+        if start_page is not None:
+            pages.add(start_page)
+        pieces.append((title, chunks, sorted(pages)))
+
+    preamble = []
+    first = boundaries[0]
+    for index, chunk, _line_no, _page in _walk_chunks(doc_out):
+        if index >= first:
+            break
+        preamble.append(chunk)
+    return preamble, pieces
+
+
+def _page_span(pages):
+    if not pages:
+        return "?"
+    return str(pages[0]) if pages[0] == pages[-1] else f"{pages[0]}-{pages[-1]}"
+
+
+def build_split_documents(doc_out, pdf_path, crc32, page_count, split_level=1, content_fields=()):
+    """Build a whole folder's worth of files: an index plus one file per
+    section. Returns [(filename, text), ...] with the index first.
+
+    Complementary to --section rather than a replacement for it: --section
+    answers one question now, --split prepares every answer in one pass, and
+    the index's per-entry line numbers mean a reader still jumps straight to
+    a heading instead of reading a file from the top."""
+    preamble, pieces = split_sections(doc_out, split_level)
+    if not pieces:
+        raise ScopeError(
+            f"no headings at level {split_level} or shallower; --split has nothing to cut on"
+        )
+
+    has_preamble = any(not PAGE_MARKER_RE.match(chunk) for chunk in preamble)
+    width = max(2, len(str(len(pieces))))
+    files = []
+    entries = []  # (level, text, filename, line within that file)
+
+    if has_preamble:
+        name = "00-preamble.md"
+        fields = _base_fields(pdf_path, crc32, page_count, content_fields) + [
+            f"parent_document: {SPLIT_INDEX_NAME}",
+            "section_title: (preamble)",
+        ]
+        files.append((name, _front_matter(fields) + "\n\n" + "\n\n".join(preamble) + "\n"))
+        entries.append((1, "(preamble)", name, len(fields) + 4))
+
+    for number, (title, chunks, pages) in enumerate(pieces, start=1):
+        name = f"{number:0{width}d}-{slugify(title)}.md"
+        fields = _base_fields(pdf_path, crc32, page_count, content_fields) + [
+            f"parent_document: {SPLIT_INDEX_NAME}",
+            f"section_title: {title}",
+            # Not source_pages: that field already means "pages in the source
+            # PDF" everywhere else, including --list-cache.
+            f"section_pages: {_page_span(pages)}",
+        ]
+        offset = len(fields) + 3  # front matter, its two --- lines, one blank
+        files.append((name, _front_matter(fields) + "\n\n" + "\n\n".join(chunks) + "\n"))
+        for level, text, line_no, _page in collect_headings(chunks):
+            entries.append((level, text, name, line_no + offset))
+
+    index_fields = _base_fields(pdf_path, crc32, page_count, content_fields) + [
+        "content_scope: split",
+        f"split_level: {split_level}",
+    ]
+    toc = ["## Contents"]
+    for level, text, name, line_no in entries:
+        toc.append(f"{'  ' * (level - 1)}- [{text}]({name}) (line {line_no})")
+    files.insert(0, (SPLIT_INDEX_NAME,
+                     _front_matter(index_fields) + "\n\n" + "\n".join(toc) + "\n"))
+    return files
 
 
 def build_toc_only_document(doc_out, pdf_path, crc32, page_count, content_fields=()):
@@ -1268,7 +1387,19 @@ def scope_suffix(options):
 
 
 def default_output_path(pdf_path, options):
-    return os.path.splitext(pdf_path)[0] + scope_suffix(options) + ".md"
+    base = os.path.splitext(pdf_path)[0]
+    if options.get("scope") == "split":
+        return base  # a folder of files, not a single .md
+    return base + scope_suffix(options) + ".md"
+
+
+def cache_probe_path(out_path, options):
+    """The file whose front matter records what an output currently holds.
+    For --split that's the index inside the folder; otherwise it's the output
+    file itself."""
+    if options.get("scope") == "split":
+        return os.path.join(out_path, SPLIT_INDEX_NAME)
+    return out_path
 
 
 def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=None):
@@ -1277,7 +1408,7 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
         out_path = default_output_path(pdf_path, options)
 
     crc32 = compute_crc32(pdf_path)
-    if not force and output_is_current(out_path, crc32, options):
+    if not force and output_is_current(cache_probe_path(out_path, options), crc32, options):
         return out_path, False  # same PDF, same scope -- nothing to do
 
     doc = fitz.open(pdf_path)
@@ -1373,10 +1504,24 @@ def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None
             include_subsections=options.get("subsections", True),
             content_fields=fields,
         )
+    elif scope == "split":
+        _write_split(doc_out, pdf_path, crc32, out_path, page_count, options, fields)
+        return
     else:
         markdown = build_document(doc_out, pdf_path, crc32, page_count, content_fields=fields)
     with open(out_path, "w") as f:
         f.write(markdown)
+
+
+def _write_split(doc_out, pdf_path, crc32, out_dir, page_count, options, fields):
+    files = build_split_documents(doc_out, pdf_path, crc32, page_count,
+                                  split_level=options.get("split_level", 1),
+                                  content_fields=fields)
+    os.makedirs(out_dir, exist_ok=True)
+    for name, text in files:
+        with open(os.path.join(out_dir, name), "w") as f:
+            f.write(text)
+    print(f"  wrote {len(files)} file(s) into {out_dir}")
 
 
 def find_pdfs(folder, recursive=False):
@@ -1535,9 +1680,9 @@ def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, u
 
 
 BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only",
-              "--no-subsections", "--fast-stats", "--strip-running-heads")
-VALUE_FLAGS = ("--jobs", "--section", "--pages")
-SCOPE_FLAGS = ("--toc-only", "--section", "--pages")  # mutually exclusive
+              "--no-subsections", "--fast-stats", "--strip-running-heads", "--split")
+VALUE_FLAGS = ("--jobs", "--section", "--pages", "--split-level")
+SCOPE_FLAGS = ("--toc-only", "--section", "--pages", "--split")  # mutually exclusive
 
 USAGE = (
     "Usage:\n"
@@ -1569,6 +1714,12 @@ USAGE = (
     "                 heading levels match a full conversion; --fast-stats\n"
     "                 measures them over the requested pages only -- faster,\n"
     "                 especially with OCR, but the levels can differ)\n"
+    "  One file per\n"
+    "  section:      pdf_to_markdown.py <input.pdf> --split [--split-level N]\n"
+    "                (writes a <name>/ folder: index.md linking to one file per\n"
+    "                 section, each entry carrying the line it starts on in that\n"
+    "                 file. --split-level 2 also cuts on ## headings. Cuts follow\n"
+    "                 the document's headings, never a size budget)\n"
     "  Trim margins: add --strip-running-heads to any conversion\n"
     "                (drops lines that repeat in the top/bottom margin of most\n"
     "                 pages -- running heads and footers. Off by default: it\n"
@@ -1638,6 +1789,13 @@ def main():
         options["scope"] = "section"
         options["section_title"] = flags["--section"]
         options["subsections"] = not flags["--no-subsections"]
+    if flags["--split"]:
+        options["scope"] = "split"
+        try:
+            options["split_level"] = int(flags.get("--split-level", 1))
+        except ValueError:
+            print("--split-level requires an integer, e.g. --split-level 2", file=sys.stderr)
+            sys.exit(1)
     if "--pages" in flags:
         options["scope"] = "pages"
         try:

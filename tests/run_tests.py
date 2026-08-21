@@ -345,6 +345,98 @@ def test_scope_flags_are_mutually_exclusive(work):
 
 
 # --------------------------------------------------------------------------
+# --split
+# --------------------------------------------------------------------------
+
+def index_entries(index_markdown):
+    """(title, filename, line) for every Contents entry in a split index."""
+    return [(m.group(1), m.group(2), int(m.group(3)))
+            for m in re.finditer(r"- \[(.+?)\]\((.+?)\) \(line (\d+)\)", index_markdown)]
+
+
+@test
+def test_split_writes_an_index_and_one_file_per_section(work):
+    out = os.path.join(work, "split")
+    run_ok(os.path.join(work, "simple.pdf"), out, "--split")
+    names = sorted(os.listdir(out))
+    assert names == ["01-model-x200-service-manual.md", "02-appendix.md", "index.md"], names
+
+    index = read(os.path.join(out, "index.md"))
+    assert "content_scope: split" in index and "split_level: 1" in index, index
+    child = read(os.path.join(out, "02-appendix.md"))
+    assert "parent_document: index.md" in child, child
+    assert "section_title: Appendix" in child, child
+    assert "section_pages: 3" in child, child
+
+
+@test
+def test_split_index_links_land_on_the_right_line(work):
+    out = os.path.join(work, "split")
+    run_ok(os.path.join(work, "simple.pdf"), out, "--split")
+    entries = index_entries(read(os.path.join(out, "index.md")))
+    assert len(entries) == 5, entries
+    for title, name, line_no in entries:
+        target = os.path.join(out, name)
+        assert os.path.exists(target), f"index links to a missing file: {name}"
+        lines = read(target).splitlines()
+        assert lines[line_no - 1].lstrip("#").strip() == title, (
+            f"{name} line {line_no} holds {lines[line_no - 1]!r}, not {title!r}"
+        )
+
+
+@test
+def test_split_children_cover_the_whole_body(work):
+    pdf = os.path.join(work, "simple.pdf")
+    full_path = os.path.join(work, "full.md")
+    out = os.path.join(work, "split")
+    run_ok(pdf, full_path)
+    run_ok(pdf, out, "--split")
+
+    pieces = []
+    for name in sorted(os.listdir(out)):
+        if name != "index.md":
+            pieces.extend(content_chunks(read(os.path.join(out, name))))
+    expected = content_chunks(read(full_path))
+    first_heading = next(i for i, c in enumerate(expected) if c.startswith("#"))
+    assert pieces == expected[first_heading:], f"\n{pieces}\n!=\n{expected[first_heading:]}"
+
+
+@test
+def test_split_level_two_cuts_deeper(work):
+    pdf = os.path.join(work, "simple.pdf")
+    out = os.path.join(work, "split2")
+    run_ok(pdf, out, "--split", "--split-level", "2")
+    names = sorted(n for n in os.listdir(out) if n != "index.md")
+    assert names == [
+        "01-model-x200-service-manual.md",
+        "02-overview.md",
+        "03-specifications.md",
+        "04-maintenance-schedule.md",
+        "05-appendix.md",
+    ], names
+
+
+@test
+def test_split_without_headings_fails_loudly(work):
+    proc = run(os.path.join(work, "no_headings.pdf"), os.path.join(work, "split"), "--split")
+    assert proc.returncode == 2, proc.returncode
+    assert "nothing to cut on" in proc.stderr, proc.stderr
+
+
+@test
+def test_split_rerun_is_a_noop_but_a_deeper_split_is_not(work):
+    pdf = os.path.join(work, "simple.pdf")
+    out = os.path.join(work, "split")
+    run_ok(pdf, out, "--split")
+    again = run_ok(pdf, out, "--split")
+    assert "Up to date" in again.stdout, again.stdout
+
+    deeper = run_ok(pdf, out, "--split", "--split-level", "2")
+    assert "Up to date" not in deeper.stdout, deeper.stdout
+    assert "split_level: 2" in read(os.path.join(out, "index.md"))
+
+
+# --------------------------------------------------------------------------
 # --strip-running-heads
 # --------------------------------------------------------------------------
 
