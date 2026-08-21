@@ -132,6 +132,46 @@ Requesting a heading that doesn't exist, or one whose name is ambiguous,
 exits non-zero and prints the available titles rather than converting the
 wrong thing -- read that list and try again with a title from it.
 
+If the question is a *specific fact* rather than a topic, there is a cheaper
+path still -- see "Answering a specific question" immediately below.
+
+## Answering a specific question: search, don't read
+
+Everything above shrinks *which file* gets read. This is about not reading a
+file at all.
+
+If the question is a specific fact -- a number, a part name, a date, a
+setting -- then even one section is more than it needs. A conversion is plain
+text, so search it instead of opening it:
+
+```bash
+grep -n "torque" manual.md
+```
+
+Then read only what matched, with the Read tool's `offset` (and `limit`)
+around those line numbers. Scanning up from a hit to the nearest
+`<!-- page N -->` marker gives its source page, so the answer stays
+traceable.
+
+**Convert the whole PDF for this, not a section.** Producing a full
+conversion costs no tokens at all -- only *reading* one does -- so the
+cheapest setup is the complete `.md` on disk, grepped, never read end to end.
+Narrowing with `--section` before grepping just risks cutting away the part
+that held the answer.
+
+Three tiers, cheapest first:
+
+1. **A specific fact** -> full conversion on disk, `grep -n`, read around the
+   hits. Hundreds of tokens.
+2. **One topic in depth** -> `--toc-only`, then `--section "<heading>"`, and
+   read that. Thousands.
+3. **The whole document** -> read the full conversion. Tens of thousands, and
+   the right call for a summary, a cross-cutting search, or a full review.
+
+Reach for the cheapest tier the question allows. Most questions people ask
+about a long document are tier 1, and get answered today at tier 2 or 3 out
+of habit.
+
 ## The skill's memory: front matter + CRC32
 
 Every `.md` this script writes opens with a small front-matter block:
