@@ -17,3 +17,6 @@ evals/
 
 # OS
 .DS_Store
+
+# tests: generated fixtures, never committed
+tests/fixtures/
