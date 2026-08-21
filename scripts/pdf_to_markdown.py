@@ -778,16 +778,57 @@ def collect_headings(doc_out):
     return headings
 
 
-def build_document(doc_out, pdf_path, crc32, page_count):
+class ScopeError(Exception):
+    """A scoped conversion (--toc-only, --section, ...) can't be satisfied for
+    this document -- e.g. no headings to index, or a section title that
+    matches nothing. Carries a message meant for stderr; the caller decides
+    whether to exit (single file) or move on to the next file (folder mode)."""
+
+
+def _base_fields(pdf_path, crc32, page_count):
+    """The front-matter fields every output carries, scoped or not. Their
+    count also fixes where the body starts in a *full* conversion, which is
+    the line numbering the Contents block always reports."""
+    return [
+        f"source_pdf: {os.path.abspath(pdf_path)}",
+        f"source_crc32: {crc32}",
+        f"source_pages: {page_count}",
+        f"converted_at: {datetime.datetime.now().isoformat(timespec='seconds')}",
+    ]
+
+
+def _front_matter(fields):
+    return "---\n" + "".join(f"{field}\n" for field in fields) + "---"
+
+
+def _body_offset(base_field_count, heading_count):
+    """Line number the body starts on in a full conversion: the front matter,
+    a blank line, the Contents block, another blank line.
+
+    Deliberately computed from the *base* field count rather than from
+    whatever front matter a given file actually ends up with. A scoped output
+    carries extra fields (content_scope, section_title, ...) that a full
+    conversion of the same PDF wouldn't have, and the whole point of the
+    Contents block's line numbers is that they address the full conversion --
+    so those extra lines must not shift them."""
+    front_matter_lines = base_field_count + 2  # opening and closing "---"
+    toc_lines = 1 + heading_count  # "## Contents" + one bullet per heading
+    return front_matter_lines + 1 + toc_lines + 1
+
+
+def _toc_block(headings, offset):
+    lines = ["## Contents"]
+    for level, text, pos, page in headings:
+        indent = "  " * (level - 1)
+        page_part = f", page {page}" if page is not None else ""
+        lines.append(f"{indent}- {text} (line {pos + offset}{page_part})")
+    return "\n".join(lines)
+
+
+def build_document(doc_out, pdf_path, crc32, page_count, scope_fields=()):
     """Assemble front matter + a line-numbered Contents block + the body."""
-    front_matter = (
-        "---\n"
-        f"source_pdf: {os.path.abspath(pdf_path)}\n"
-        f"source_crc32: {crc32}\n"
-        f"source_pages: {page_count}\n"
-        f"converted_at: {datetime.datetime.now().isoformat(timespec='seconds')}\n"
-        "---"
-    )
+    base = _base_fields(pdf_path, crc32, page_count)
+    front_matter = _front_matter(base + list(scope_fields))
 
     headings = collect_headings(doc_out)
     body_text = "\n\n".join(doc_out)
@@ -795,23 +836,26 @@ def build_document(doc_out, pdf_path, crc32, page_count):
     if not headings:
         return front_matter + "\n\n" + body_text + "\n"
 
-    # The body's line numbers above assume the body starts at line 1; once we
-    # know how many lines the front matter + Contents block occupy, shift
-    # every heading's recorded line by that fixed amount.
-    toc_entry_count = len(headings)
-    toc_line_count = 1 + toc_entry_count  # "## Contents" + one bullet per heading
-    front_matter_line_count = front_matter.count("\n") + 1
-    # front matter, blank, TOC (toc_line_count lines), blank, then body starts.
-    offset = front_matter_line_count + 1 + toc_line_count + 1
+    offset = _body_offset(len(base), len(headings))
+    return front_matter + "\n\n" + _toc_block(headings, offset) + "\n\n" + body_text + "\n"
 
-    toc_lines = ["## Contents"]
-    for level, text, pos, page in headings:
-        indent = "  " * (level - 1)
-        page_part = f", page {page}" if page is not None else ""
-        toc_lines.append(f"{indent}- {text} (line {pos + offset}{page_part})")
-    toc_text = "\n".join(toc_lines)
 
-    return front_matter + "\n\n" + toc_text + "\n\n" + body_text + "\n"
+def build_toc_only_document(doc_out, pdf_path, crc32, page_count):
+    """Same front matter + Contents block as a full conversion, but with the
+    body omitted -- an index of a long document for a fraction of its size.
+
+    The line numbers in the Contents block still refer to the positions those
+    headings would have in the *full* conversion, not to positions in this
+    much shorter file, so an index read now still addresses a full or
+    sectioned conversion produced later."""
+    headings = collect_headings(doc_out)
+    if not headings:
+        raise ScopeError("no headings detected; --toc-only would produce an empty index")
+
+    base = _base_fields(pdf_path, crc32, page_count)
+    front_matter = _front_matter(base + ["content_scope: toc-only"])
+    offset = _body_offset(len(base), len(headings))
+    return front_matter + "\n\n" + _toc_block(headings, offset) + "\n"
 
 
 def _warn_if_ocr_unavailable(pdf_path, page_count, use_ocr, page_data):
@@ -826,9 +870,22 @@ def _compute_global_stats(page_data):
     return body_size, size_to_level
 
 
-def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True):
+def scope_suffix(options):
+    """Filename suffix that keeps a scoped output from overwriting (or being
+    mistaken for) the full conversion's plain <name>.md."""
+    if options.get("scope") == "toc-only":
+        return ".toc"
+    return ""
+
+
+def default_output_path(pdf_path, options):
+    return os.path.splitext(pdf_path)[0] + scope_suffix(options) + ".md"
+
+
+def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=None):
+    options = options or {}
     if out_path is None:
-        out_path = os.path.splitext(pdf_path)[0] + ".md"
+        out_path = default_output_path(pdf_path, options)
 
     crc32 = compute_crc32(pdf_path)
     if not force and read_existing_crc32(out_path) == crc32:
@@ -870,12 +927,16 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True):
 
     doc_out = _add_page_markers(per_page_chunks)
 
-    _write_markdown(doc_out, pdf_path, crc32, out_path, page_count)
+    _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options)
     return out_path, True
 
 
-def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count):
-    markdown = build_document(doc_out, pdf_path, crc32, page_count)
+def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None):
+    options = options or {}
+    if options.get("scope") == "toc-only":
+        markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count)
+    else:
+        markdown = build_document(doc_out, pdf_path, crc32, page_count)
     with open(out_path, "w") as f:
         f.write(markdown)
 
@@ -994,7 +1055,8 @@ def _convert_folder_shared_pool(tasks, force, jobs, use_ocr):
             print(f"FAILED on {pdf_path}: {exc}", file=sys.stderr)
 
 
-def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, use_ocr=True):
+def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, use_ocr=True, options=None):
+    options = options or {}
     pdfs = find_pdfs(folder, recursive=recursive)
     if not pdfs:
         print(f"No PDF files found in {folder}", file=sys.stderr)
@@ -1007,89 +1069,124 @@ def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, u
     for pdf_path in pdfs:
         if out_dir:
             rel = os.path.relpath(pdf_path, folder)
-            out_path = os.path.join(out_dir, os.path.splitext(rel)[0] + ".md")
+            out_path = os.path.join(out_dir, os.path.splitext(rel)[0] + scope_suffix(options) + ".md")
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
         else:
             out_path = None
         tasks.append((pdf_path, out_path))
 
-    if jobs > 1 and len(tasks) > 1:
+    scoped = options.get("scope", "full") != "full"
+    if jobs > 1 and len(tasks) > 1 and not scoped:
         _convert_folder_shared_pool(tasks, force, jobs, use_ocr)
     else:
-        # A single PDF, or --jobs 1: no benefit from a shared multi-file
-        # pool, so fall back to this one file's own page-level splitting.
+        # A single PDF, --jobs 1, or a scoped conversion: no benefit from (or,
+        # for a scoped run, no support in) the shared multi-file pool, so fall
+        # back to this one file's own page-level splitting.
         for pdf_path, out_path in tasks:
             try:
-                result, written = convert(pdf_path, out_path, force=force, jobs=jobs, use_ocr=use_ocr)
+                result, written = convert(pdf_path, out_path, force=force, jobs=jobs, use_ocr=use_ocr, options=options)
                 print(f"{'Wrote' if written else 'Up to date, skipped'}: {result}")
             except Exception as exc:  # noqa: BLE001 - one bad PDF shouldn't stop the batch
                 print(f"FAILED on {pdf_path}: {exc}", file=sys.stderr)
 
 
+BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only")
+VALUE_FLAGS = ("--jobs",)
+
+USAGE = (
+    "Usage:\n"
+    "  Single file:  pdf_to_markdown.py <input.pdf> [output.md] [--force] [--jobs N] [--no-ocr]\n"
+    "  Whole folder: pdf_to_markdown.py <folder> [output_folder] [--recursive] [--force] [--jobs N] [--no-ocr]\n"
+    "                (writes each <name>.md next to its source PDF if\n"
+    "                 output_folder is omitted; --recursive also descends\n"
+    "                 into subfolders; --force reconverts even if the PDF's\n"
+    "                 CRC32 already matches the existing .md; --jobs N splits\n"
+    "                 a PDF's pages across N worker processes, default 1;\n"
+    "                 --no-ocr disables the OCR fallback for scanned pages)\n"
+    "  Index only:   pdf_to_markdown.py <input.pdf> --toc-only\n"
+    "                (writes <name>.toc.md: front matter + the Contents block\n"
+    "                 and nothing else, so a long document can be surveyed for\n"
+    "                 a fraction of its size. The line numbers it reports are\n"
+    "                 the ones the full conversion uses, so the index stays\n"
+    "                 valid for a full conversion done afterwards)\n"
+    "  List cache:   pdf_to_markdown.py --list-cache <folder> [--recursive]\n"
+    "                (reports every already-converted .md in <folder> --\n"
+    "                 source PDF page count, last-read date, and whether\n"
+    "                 it's still up to date with that PDF -- no conversion)"
+)
+
+
+def parse_args(raw):
+    """Split argv into (flags dict, positional list). Unknown --options are
+    rejected rather than silently treated as a filename, which would
+    otherwise surface as a confusing 'no such file' much later."""
+    flags = {name: False for name in BOOL_FLAGS}
+    values = {}
+    positional = []
+    i = 0
+    while i < len(raw):
+        arg = raw[i]
+        if arg in BOOL_FLAGS:
+            flags[arg] = True
+        elif arg in VALUE_FLAGS:
+            if i + 1 >= len(raw):
+                print(f"{arg} requires a value", file=sys.stderr)
+                sys.exit(1)
+            values[arg] = raw[i + 1]
+            i += 1
+        elif arg.startswith("--"):
+            print(f"Unknown option: {arg}\n\n{USAGE}", file=sys.stderr)
+            sys.exit(1)
+        else:
+            positional.append(arg)
+        i += 1
+    flags.update(values)
+    return flags, positional
+
+
 def main():
-    raw = sys.argv[1:]
-    recursive = "--recursive" in raw
-    force = "--force" in raw
-    use_ocr = "--no-ocr" not in raw
-    list_cache_mode = "--list-cache" in raw
+    flags, positional = parse_args(sys.argv[1:])
+    recursive = flags["--recursive"]
+    force = flags["--force"]
+    use_ocr = not flags["--no-ocr"]
 
     jobs = 1
-    if "--jobs" in raw:
-        idx = raw.index("--jobs")
+    if "--jobs" in flags:
         try:
-            jobs = max(1, int(raw[idx + 1]))
-        except (IndexError, ValueError):
+            jobs = max(1, int(flags["--jobs"]))
+        except ValueError:
             print("--jobs requires an integer, e.g. --jobs 4", file=sys.stderr)
             sys.exit(1)
 
-    positional = []
-    skip_next = False
-    for a in raw:
-        if skip_next:
-            skip_next = False
-            continue
-        if a in ("--recursive", "--force", "--no-ocr", "--list-cache"):
-            continue
-        if a == "--jobs":
-            skip_next = True
-            continue
-        positional.append(a)
+    options = {}
+    if flags["--toc-only"]:
+        options["scope"] = "toc-only"
 
-    usage = (
-        "Usage:\n"
-        "  Single file:  pdf_to_markdown.py <input.pdf> [output.md] [--force] [--jobs N] [--no-ocr]\n"
-        "  Whole folder: pdf_to_markdown.py <folder> [output_folder] [--recursive] [--force] [--jobs N] [--no-ocr]\n"
-        "                (writes each <name>.md next to its source PDF if\n"
-        "                 output_folder is omitted; --recursive also descends\n"
-        "                 into subfolders; --force reconverts even if the PDF's\n"
-        "                 CRC32 already matches the existing .md; --jobs N splits\n"
-        "                 a PDF's pages across N worker processes, default 1;\n"
-        "                 --no-ocr disables the OCR fallback for scanned pages)\n"
-        "  List cache:   pdf_to_markdown.py --list-cache <folder> [--recursive]\n"
-        "                (reports every already-converted .md in <folder> --\n"
-        "                 source PDF page count, last-read date, and whether\n"
-        "                 it's still up to date with that PDF -- no conversion)"
-    )
-
-    if list_cache_mode:
+    if flags["--list-cache"]:
         if len(positional) != 1:
-            print(usage, file=sys.stderr)
+            print(USAGE, file=sys.stderr)
             sys.exit(1)
         list_cache(positional[0], recursive=recursive)
         return
 
     if len(positional) not in (1, 2):
-        print(usage, file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         sys.exit(1)
 
     input_path = positional[0]
     second = positional[1] if len(positional) == 2 else None
 
-    if os.path.isdir(input_path):
-        convert_folder(input_path, out_dir=second, recursive=recursive, force=force, jobs=jobs, use_ocr=use_ocr)
-    else:
-        result, written = convert(input_path, second, force=force, jobs=jobs, use_ocr=use_ocr)
-        print(f"{'Wrote' if written else 'Up to date, skipped'}: {result}")
+    try:
+        if os.path.isdir(input_path):
+            convert_folder(input_path, out_dir=second, recursive=recursive, force=force,
+                           jobs=jobs, use_ocr=use_ocr, options=options)
+        else:
+            result, written = convert(input_path, second, force=force, jobs=jobs,
+                                      use_ocr=use_ocr, options=options)
+            print(f"{'Wrote' if written else 'Up to date, skipped'}: {result}")
+    except ScopeError as exc:
+        print(f"{input_path}: {exc}", file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

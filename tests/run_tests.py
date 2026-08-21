@@ -115,6 +115,60 @@ def test_unchanged_pdf_is_a_noop(work):
     assert read(out) == before, "a no-op run rewrote the file"
 
 
+# --------------------------------------------------------------------------
+# --toc-only
+# --------------------------------------------------------------------------
+
+def contents_block(markdown):
+    lines = markdown.splitlines()
+    start = lines.index("## Contents")
+    out = [lines[start]]
+    for line in lines[start + 1:]:
+        if not line.strip():
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+@test
+def test_toc_only_matches_full_line_numbers(work):
+    pdf = os.path.join(work, "simple.pdf")
+    full = os.path.join(work, "full.md")
+    run_ok(pdf, full)
+    run_ok(pdf, "--toc-only")
+
+    toc = read(os.path.join(work, "simple.toc.md"))
+    assert "content_scope: toc-only" in toc, toc
+    assert contents_block(toc) == contents_block(read(full)), (
+        "the index's line numbers must address the full conversion\n"
+        f"--- toc-only ---\n{contents_block(toc)}\n--- full ---\n{contents_block(read(full))}"
+    )
+
+
+@test
+def test_toc_only_omits_the_body(work):
+    run_ok(os.path.join(work, "simple.pdf"), "--toc-only")
+    toc = read(os.path.join(work, "simple.toc.md"))
+    assert "Worn drive belt" not in toc, "body content leaked into the index"
+    assert len(toc) < len(read(os.path.join(BASELINE_DIR, "simple.md")))
+
+
+@test
+def test_toc_only_without_headings_fails_loudly(work):
+    out = os.path.join(work, "no_headings.toc.md")
+    proc = run(os.path.join(work, "no_headings.pdf"), "--toc-only")
+    assert proc.returncode != 0, "an empty index should not be reported as success"
+    assert "no headings detected" in proc.stderr, proc.stderr
+    assert not os.path.exists(out), "wrote an empty index file anyway"
+
+
+@test
+def test_unknown_option_is_rejected(work):
+    proc = run(os.path.join(work, "simple.pdf"), "--nope")
+    assert proc.returncode != 0
+    assert "Unknown option" in proc.stderr, proc.stderr
+
+
 def main(selectors):
     work = tempfile.mkdtemp(prefix="pdf2md-tests-")
     try:
