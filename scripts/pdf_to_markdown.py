@@ -755,26 +755,33 @@ def _add_page_markers(per_page_chunks):
     return doc_out
 
 
-def collect_headings(doc_out):
-    """Walk the assembled body chunks and return the heading list the
-    Contents block is built from: (level, text, line_within_body, page) per
-    heading, plus the page each one starts on, tracked from the `<!-- page N
-    -->` markers interleaved into the same chunk list.
+def _walk_chunks(doc_out):
+    """Yield (index, chunk, line_within_body, page) for every assembled body
+    chunk, tracking the current source page from the `<!-- page N -->`
+    markers interleaved into the same list.
 
-    Line numbers are 1-based *within the body alone*; the caller shifts them
-    by however many lines the front matter and Contents block end up
-    occupying above it."""
-    headings = []
+    Line numbers are 1-based *within the body alone*; callers shift them by
+    however many lines the front matter and Contents block occupy above it.
+    Both the Contents block and section slicing count lines from here, so
+    the two can't drift apart."""
     line_no = 1
     current_page = None
-    for chunk in doc_out:
+    for index, chunk in enumerate(doc_out):
         page_match = PAGE_MARKER_RE.match(chunk)
         if page_match:
             current_page = int(page_match.group(1))
+        yield index, chunk, line_no, current_page
+        line_no += chunk.count("\n") + 1 + 1  # chunk's own lines + trailing blank separator
+
+
+def collect_headings(doc_out):
+    """The heading list the Contents block is built from: (level, text,
+    line_within_body, page) per heading."""
+    headings = []
+    for _index, chunk, line_no, page in _walk_chunks(doc_out):
         m = HEADING_RE.match(chunk)
         if m:
-            headings.append((len(m.group(1)), m.group(2), line_no, current_page))
-        line_no += chunk.count("\n") + 1 + 1  # chunk's own lines + trailing blank separator
+            headings.append((len(m.group(1)), m.group(2), line_no, page))
     return headings
 
 
@@ -840,6 +847,135 @@ def build_document(doc_out, pdf_path, crc32, page_count, scope_fields=()):
     return front_matter + "\n\n" + _toc_block(headings, offset) + "\n\n" + body_text + "\n"
 
 
+SLUG_STRIP_RE = re.compile(r"[^a-z0-9]+")
+MAX_SLUG_CHARS = 60
+MAX_LISTED_TITLES = 30  # a "did you mean" list past this stops being helpful
+
+
+def slugify(text):
+    """Filename-safe form of a heading title, for naming a section's output."""
+    slug = SLUG_STRIP_RE.sub("-", text.lower()).strip("-")
+    return slug[:MAX_SLUG_CHARS].strip("-") or "section"
+
+
+def _heading_chunks(doc_out):
+    """(index, level, text) for every heading chunk, in document order."""
+    found = []
+    for index, chunk, _line_no, _page in _walk_chunks(doc_out):
+        m = HEADING_RE.match(chunk)
+        if m:
+            found.append((index, len(m.group(1)), m.group(2)))
+    return found
+
+
+def find_section_heading(doc_out, section_title):
+    """Locate the heading a --section request names, trying progressively
+    looser matches: exact and case-sensitive, then exact case-insensitive,
+    then case-insensitive substring. Returns (index, level, text).
+
+    A substring query matching more than one heading raises instead of
+    picking one -- silently converting the wrong section is worse than an
+    error the caller can fix by being more specific. An *exact* query
+    matching several identical titles is different: no more specific query
+    exists, so the first is used and the duplication is reported on stderr."""
+    headings = _heading_chunks(doc_out)
+    if not headings:
+        raise ScopeError("no headings detected; --section has nothing to match against")
+
+    wanted = section_title.strip()
+    tiers = (
+        [h for h in headings if h[2] == wanted],
+        [h for h in headings if h[2].lower() == wanted.lower()],
+        [h for h in headings if wanted.lower() in h[2].lower()],
+    )
+
+    for tier_index, matches in enumerate(tiers):
+        if not matches:
+            continue
+        if len(matches) > 1 and tier_index == 2:
+            listed = "\n".join(f"  {text}" for _i, _lvl, text in matches)
+            raise ScopeError(
+                f"--section {wanted!r} matches {len(matches)} headings; "
+                f"be more specific:\n{listed}"
+            )
+        if len(matches) > 1:
+            print(
+                f"--section {wanted!r} appears {len(matches)} times; using the first",
+                file=sys.stderr,
+            )
+        return matches[0]
+
+    listed = "\n".join(f"  {text}" for _i, _lvl, text in headings[:MAX_LISTED_TITLES])
+    more = "" if len(headings) <= MAX_LISTED_TITLES else f"\n  ... and {len(headings) - MAX_LISTED_TITLES} more"
+    raise ScopeError(f"--section {wanted!r} matches no heading. Available:\n{listed}{more}")
+
+
+def slice_section(doc_out, section_title, include_subsections=True):
+    """Return (chunks, first_line, last_line, title) for the named heading:
+    the heading itself and everything after it, up to but not including the
+    next heading that ends it.
+
+    With include_subsections (the default) a section runs until the next
+    heading at the same level or higher, so `## Foo` keeps its `###`
+    children; without it, the next heading of any level ends the slice.
+
+    Page markers inside the slice are kept as they are, and the marker in
+    effect where the section starts is re-emitted at the top -- otherwise the
+    slice would lose its page provenance, since the marker that established
+    it sits above the heading and outside the cut.
+
+    The returned line numbers are body-relative, in the same numbering
+    collect_headings uses; the caller shifts them onto the full document."""
+    start_index, level, title = find_section_heading(doc_out, section_title)
+
+    selected = []  # (line_no, chunk)
+    start_page = None
+    for index, chunk, line_no, page in _walk_chunks(doc_out):
+        if index < start_index:
+            start_page = page
+            continue
+        if index > start_index:
+            m = HEADING_RE.match(chunk)
+            if m and (not include_subsections or len(m.group(1)) <= level):
+                break
+        selected.append((line_no, chunk))
+
+    # A page marker sitting right before the heading that ended the section
+    # belongs to the *next* section's first page, not to this one: keeping it
+    # would leave a marker with no content under it and overstate the slice's
+    # page range by one.
+    while len(selected) > 1 and PAGE_MARKER_RE.match(selected[-1][1]):
+        selected.pop()
+
+    chunks = [chunk for _line_no, chunk in selected]
+    start_line = selected[0][0]
+    end_line = selected[-1][0] + selected[-1][1].count("\n")
+
+    if start_page is not None and not PAGE_MARKER_RE.match(chunks[0]):
+        chunks.insert(0, f"<!-- page {start_page} -->")
+
+    return chunks, start_line, end_line, title
+
+
+def build_section_document(doc_out, pdf_path, crc32, page_count, section_title,
+                           include_subsections=True):
+    """Front matter + one section's chunks. No Contents block: the file is a
+    single named section already, and a second numbering scheme sitting next
+    to `section_source_lines` would only be ambiguous about which document
+    its line numbers address."""
+    chunks, start_line, end_line, title = slice_section(
+        doc_out, section_title, include_subsections=include_subsections
+    )
+    base = _base_fields(pdf_path, crc32, page_count)
+    offset = _body_offset(len(base), len(collect_headings(doc_out)))
+    scope_fields = [
+        "content_scope: section",
+        f"section_title: {title}",
+        f"section_source_lines: {start_line + offset}-{end_line + offset}",
+    ]
+    return _front_matter(base + scope_fields) + "\n\n" + "\n\n".join(chunks) + "\n"
+
+
 def build_toc_only_document(doc_out, pdf_path, crc32, page_count):
     """Same front matter + Contents block as a full conversion, but with the
     body omitted -- an index of a long document for a fraction of its size.
@@ -873,8 +1009,11 @@ def _compute_global_stats(page_data):
 def scope_suffix(options):
     """Filename suffix that keeps a scoped output from overwriting (or being
     mistaken for) the full conversion's plain <name>.md."""
-    if options.get("scope") == "toc-only":
+    scope = options.get("scope")
+    if scope == "toc-only":
         return ".toc"
+    if scope == "section":
+        return "." + slugify(options["section_title"])
     return ""
 
 
@@ -933,8 +1072,15 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
 
 def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None):
     options = options or {}
-    if options.get("scope") == "toc-only":
+    scope = options.get("scope", "full")
+    if scope == "toc-only":
         markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count)
+    elif scope == "section":
+        markdown = build_section_document(
+            doc_out, pdf_path, crc32, page_count,
+            options["section_title"],
+            include_subsections=options.get("subsections", True),
+        )
     else:
         markdown = build_document(doc_out, pdf_path, crc32, page_count)
     with open(out_path, "w") as f:
@@ -1090,8 +1236,9 @@ def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, u
                 print(f"FAILED on {pdf_path}: {exc}", file=sys.stderr)
 
 
-BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only")
-VALUE_FLAGS = ("--jobs",)
+BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only",
+              "--no-subsections")
+VALUE_FLAGS = ("--jobs", "--section")
 
 USAGE = (
     "Usage:\n"
@@ -1109,6 +1256,13 @@ USAGE = (
     "                 a fraction of its size. The line numbers it reports are\n"
     "                 the ones the full conversion uses, so the index stays\n"
     "                 valid for a full conversion done afterwards)\n"
+    "  One section:  pdf_to_markdown.py <input.pdf> --section \"<heading>\" [--no-subsections]\n"
+    "                (writes <name>.<slug>.md holding just that heading and\n"
+    "                 everything under it. The title is matched exactly first,\n"
+    "                 then case-insensitively, then as a substring; an ambiguous\n"
+    "                 or unmatched title exits 2 and lists the candidates rather\n"
+    "                 than guessing. --no-subsections stops at the next heading\n"
+    "                 of any level instead of keeping nested ones)\n"
     "  List cache:   pdf_to_markdown.py --list-cache <folder> [--recursive]\n"
     "                (reports every already-converted .md in <folder> --\n"
     "                 source PDF page count, last-read date, and whether\n"
@@ -1159,8 +1313,15 @@ def main():
             sys.exit(1)
 
     options = {}
+    if flags["--toc-only"] and "--section" in flags:
+        print("--toc-only and --section are mutually exclusive", file=sys.stderr)
+        sys.exit(1)
     if flags["--toc-only"]:
         options["scope"] = "toc-only"
+    if "--section" in flags:
+        options["scope"] = "section"
+        options["section_title"] = flags["--section"]
+        options["subsections"] = not flags["--no-subsections"]
 
     if flags["--list-cache"]:
         if len(positional) != 1:

@@ -162,6 +162,118 @@ def test_toc_only_without_headings_fails_loudly(work):
     assert not os.path.exists(out), "wrote an empty index file anyway"
 
 
+# --------------------------------------------------------------------------
+# --section
+# --------------------------------------------------------------------------
+
+PAGE_MARKER_RE = re.compile(r"^<!-- page \d+ -->$")
+
+
+def content_chunks(markdown):
+    """The body's chunks with page markers dropped -- the actual content,
+    independent of how provenance markers happen to be re-emitted."""
+    return [c for c in body_of(markdown).split("\n\n") if not PAGE_MARKER_RE.match(c)]
+
+
+def top_level_titles(markdown):
+    titles = []
+    for line in body_of(markdown).splitlines():
+        if line.startswith("# "):
+            titles.append(line[2:])
+    return titles
+
+
+@test
+def test_sections_cover_the_whole_body(work):
+    """Property: extracting every top-level section one at a time and
+    concatenating them reproduces the full body, with nothing lost and
+    nothing repeated."""
+    pdf = os.path.join(work, "simple.pdf")
+    full_path = os.path.join(work, "full.md")
+    run_ok(pdf, full_path)
+    full = read(full_path)
+
+    titles = top_level_titles(full)
+    assert len(titles) >= 2, f"fixture needs several top-level sections, got {titles}"
+
+    pieces = []
+    for title in titles:
+        out = os.path.join(work, f"section-{slug(title)}.md")
+        run_ok(pdf, out, "--section", title)
+        pieces.extend(content_chunks(read(out)))
+
+    expected = content_chunks(full)
+    first_heading = next(i for i, c in enumerate(expected) if c.startswith("#"))
+    assert pieces == expected[first_heading:], (
+        "sections don't tile the body\n"
+        f"--- concatenated ---\n{pieces}\n--- expected ---\n{expected[first_heading:]}"
+    )
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+@test
+def test_section_records_its_source_lines(work):
+    pdf = os.path.join(work, "simple.pdf")
+    full_path = os.path.join(work, "full.md")
+    run_ok(pdf, full_path)
+    run_ok(pdf, "--section", "Specifications")
+
+    section = read(os.path.join(work, "simple.specifications.md"))
+    assert "content_scope: section" in section, section
+    assert "section_title: Specifications" in section, section
+
+    span = re.search(r"section_source_lines: (\d+)-(\d+)", section)
+    assert span, section
+    start = int(span.group(1))
+    toc_line = re.search(r"- Specifications \(line (\d+)", read(full_path))
+    assert toc_line and int(toc_line.group(1)) == start, (
+        f"section starts at {start} but the Contents block says {toc_line and toc_line.group(1)}"
+    )
+
+    full_lines = read(full_path).splitlines()
+    assert full_lines[start - 1] == "## Specifications", full_lines[start - 1]
+    end = int(span.group(2))
+    assert full_lines[end - 1].strip(), "source line range ends past the section's last line"
+
+
+@test
+def test_section_keeps_subsections_unless_told_otherwise(work):
+    pdf = os.path.join(work, "simple.pdf")
+    run_ok(pdf, os.path.join(work, "with.md"), "--section", "Model X200 Service Manual")
+    run_ok(pdf, os.path.join(work, "without.md"), "--section", "Model X200 Service Manual",
+           "--no-subsections")
+    assert "## Overview" in read(os.path.join(work, "with.md"))
+    assert "## Overview" not in read(os.path.join(work, "without.md"))
+
+
+@test
+def test_section_match_is_case_insensitive_and_substring(work):
+    pdf = os.path.join(work, "simple.pdf")
+    run_ok(pdf, os.path.join(work, "ci.md"), "--section", "maintenance schedule")
+    assert "## Maintenance Schedule" in read(os.path.join(work, "ci.md"))
+    run_ok(pdf, os.path.join(work, "sub.md"), "--section", "Appen")
+    assert "# Appendix" in read(os.path.join(work, "sub.md"))
+
+
+@test
+def test_unmatched_section_lists_the_alternatives(work):
+    proc = run(os.path.join(work, "simple.pdf"), "--section", "Nonexistent")
+    assert proc.returncode == 2, proc.returncode
+    assert "matches no heading" in proc.stderr, proc.stderr
+    assert "Maintenance Schedule" in proc.stderr, proc.stderr
+
+
+@test
+def test_ambiguous_section_refuses_to_guess(work):
+    # "e" is a substring of every heading in the fixture.
+    proc = run(os.path.join(work, "simple.pdf"), "--section", "e")
+    assert proc.returncode == 2, proc.returncode
+    assert "be more specific" in proc.stderr, proc.stderr
+
+
 @test
 def test_unknown_option_is_rejected(work):
     proc = run(os.path.join(work, "simple.pdf"), "--nope")

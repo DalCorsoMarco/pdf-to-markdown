@@ -3,9 +3,13 @@
 
 Fixtures are generated, never committed: PyMuPDF is already a hard
 requirement of the converter, so the repo carries the recipe instead of
-binary artifacts. Regenerating is idempotent -- document metadata and the
-file ID are pinned, so the same call produces the same bytes and a
-fixture's CRC32 stays stable across runs, which the cache tests rely on.
+binary artifacts.
+
+Content is fixed, but the bytes are not: PyMuPDF writes a fresh file ID on
+every save, so two runs produce PDFs with different CRC32s. Nothing depends
+on cross-run byte stability -- the suite builds its fixtures once into a
+temp directory and works within that -- but a test that compares a stored
+checksum against a regenerated fixture would be wrong to expect a match.
 
     python3 tests/make_fixtures.py [output_dir]
 
@@ -27,11 +31,10 @@ LINE_GAP = 16.0
 
 def _new_doc():
     doc = fitz.open()
-    # Cleared and pinned so the saved bytes don't carry a creation timestamp
-    # or a random file ID -- that is what keeps a regenerated fixture
-    # byte-identical (and therefore CRC-identical) run to run.
+    # Keeps the fixture free of a creation timestamp and producer string --
+    # not enough for byte-stability (see the module docstring), just less
+    # incidental noise in a file the tests read back.
     doc.set_metadata({})
-    doc.xref_set_key(-1, "ID", "[<0102030405060708090a0b0c0d0e0f10><0102030405060708090a0b0c0d0e0f10>]")
     return doc
 
 
