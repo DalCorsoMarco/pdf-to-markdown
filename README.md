@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="#quick-start">Quick start</a> ·
   <a href="#why-this-exists">Why</a> ·
   <a href="#what-you-get">What you get</a> ·
   <a href="#performance">Performance</a> ·
@@ -29,22 +30,46 @@
 
 ---
 
-It's a Claude Code **skill**: a `SKILL.md` file that tells Claude when and
-how to use the bundled script, plus the script itself
-(`scripts/pdf_to_markdown.py`). The script is a **deterministic, standalone
-Python tool** — no model/LLM involved in the conversion itself. Point it at
-a PDF, get real Markdown back: headings, tables, and reading order intact,
-for the cost of running Python, not tokens.
+A Claude Code **skill**: a `SKILL.md` that tells Claude when to reach for the
+bundled script, plus the script itself (`scripts/pdf_to_markdown.py`) — a
+**deterministic, standalone Python tool with no model anywhere in the
+conversion path**. Point it at a PDF, get real Markdown back: headings,
+tables and reading order intact, for the cost of running Python, not tokens.
 
-This approach has since grown into a family of sibling skills, each
-applying the same zero-token, deterministic conversion to a different
-office format:
-[`pptx-to-markdown`](https://github.com/DalCorsoMarco/pptx-to-markdown)
-for PowerPoint,
-[`docx-to-markdown`](https://github.com/DalCorsoMarco/docx-to-markdown)
-for Word, and
-[`xlsx-to-markdown`](https://github.com/DalCorsoMarco/xlsx-to-markdown)
-for Excel.
+One of a family doing the same for the other office formats —
+[pptx](https://github.com/DalCorsoMarco/pptx-to-markdown) ·
+[docx](https://github.com/DalCorsoMarco/docx-to-markdown) ·
+[xlsx](https://github.com/DalCorsoMarco/xlsx-to-markdown) — each adapted to
+how much real structure its format actually exposes.
+
+## Quick start
+
+```bash
+# One PDF, one Markdown file, next to the original
+python3 scripts/pdf_to_markdown.py manual.pdf
+
+# Just the index of a long one -- every heading, a few KB
+python3 scripts/pdf_to_markdown.py manual.pdf --toc-only
+
+# Just one section of it
+python3 scripts/pdf_to_markdown.py manual.pdf --section "Maintenance Schedule"
+
+# A specific fact? Don't read the conversion -- search it
+grep -n "torque" manual.md
+```
+
+**How much you actually read** — the same commands, cheapest first.
+Measured on a real 125-page manual (see [Reading cost](#reading-cost-what-the-scoping-options-save)):
+
+| Your question | What you read | Size |
+|---|---|---|
+| "What's the torque spec?" | the lines grep matched | a handful of lines |
+| "How does maintenance work?" | one `--section` file | 25 KB (~6k tokens) |
+| "What's in this manual?" | the index | 30 KB (~7k tokens) |
+| "Summarize the whole thing" | the full conversion | 533 KB (~133k tokens) |
+
+Converting is free either way — the script uses no model tokens at all. The
+only thing you ever pay for is what you then read.
 
 ## Why this exists
 
