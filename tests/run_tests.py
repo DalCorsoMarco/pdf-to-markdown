@@ -345,8 +345,90 @@ def test_scope_flags_are_mutually_exclusive(work):
 
 
 # --------------------------------------------------------------------------
+# --strip-running-heads
+# --------------------------------------------------------------------------
+
+@test
+def test_running_heads_are_removed(work):
+    pdf = os.path.join(work, "running_heads.pdf")
+    plain = os.path.join(work, "plain.md")
+    stripped = os.path.join(work, "stripped.md")
+    run_ok(pdf, plain)
+    run_ok(pdf, stripped, "--strip-running-heads")
+
+    before, after = read(plain), read(stripped)
+    assert "Acme Industrial Handbook" in before and "Page 1 of 8" in before, before
+    assert "Acme Industrial Handbook" not in after, after
+    assert "Page 1 of 8" not in after and "Page 5 of 8" not in after, after
+    assert "removed_running_heads: 2" in after, after
+    # ... and nothing else went with them.
+    for n in range(1, 9):
+        assert f"Section {n} covers routine operation" in after, f"lost body text on page {n}"
+
+
+@test
+def test_repeated_heading_survives_stripping(work):
+    """"Chapter N" sits inside the top band and repeats on every page, so
+    frequency and position both flag it -- but it reads as a heading, and a
+    heading is never dropped."""
+    out = os.path.join(work, "stripped.md")
+    run_ok(os.path.join(work, "running_heads.pdf"), out, "--strip-running-heads")
+    body = read(out)
+    for n in range(1, 9):
+        assert f"# Chapter {n}" in body, f"dropped the Chapter {n} heading"
+
+
+@test
+def test_stripping_is_inert_without_running_heads(work):
+    pdf = os.path.join(work, "plain_long.pdf")
+    plain = os.path.join(work, "plain.md")
+    stripped = os.path.join(work, "stripped.md")
+    run_ok(pdf, plain)
+    run_ok(pdf, stripped, "--strip-running-heads")
+    assert body_of(read(plain)) == body_of(read(stripped)), (
+        "a document with no repeated margins came out different anyway"
+    )
+    assert "removed_running_heads: 0" in read(stripped)
+
+
+@test
+def test_stripping_is_a_noop_on_short_documents(work):
+    pdf = os.path.join(work, "simple.pdf")  # 3 pages, below the 5-page floor
+    plain = os.path.join(work, "plain.md")
+    stripped = os.path.join(work, "stripped.md")
+    run_ok(pdf, plain)
+    run_ok(pdf, stripped, "--strip-running-heads")
+    assert body_of(read(plain)) == body_of(read(stripped))
+
+
+@test
+def test_stripping_keeps_contents_line_numbers_honest(work):
+    """removed_running_heads is a front-matter line like any other, so the
+    Contents block has to count it when saying where the body starts."""
+    out = os.path.join(work, "stripped.md")
+    run_ok(os.path.join(work, "running_heads.pdf"), out, "--strip-running-heads")
+    markdown = read(out)
+    lines = markdown.splitlines()
+    for entry in re.finditer(r"- (Chapter \d+) \(line (\d+)", markdown):
+        title, line_no = entry.group(1), int(entry.group(2))
+        assert lines[line_no - 1] == f"# {title}", (
+            f"Contents points at line {line_no} for {title}, which holds "
+            f"{lines[line_no - 1]!r}"
+        )
+
+
+# --------------------------------------------------------------------------
 # Cache: CRC32 alone isn't identity any more
 # --------------------------------------------------------------------------
+
+@test
+def test_strip_running_heads_is_part_of_cache_identity(work):
+    pdf = os.path.join(work, "running_heads.pdf")
+    out = os.path.join(work, "same-name.md")
+    run_ok(pdf, out, "--strip-running-heads")
+    proc = run_ok(pdf, out)
+    assert "Up to date" not in proc.stdout, proc.stdout
+    assert "Acme Industrial Handbook" in read(out), "the untrimmed conversion never happened"
 
 @test
 def test_different_scope_is_not_a_noop(work):

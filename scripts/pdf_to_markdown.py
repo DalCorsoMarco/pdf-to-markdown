@@ -588,10 +588,13 @@ def convert_lines_to_markdown(lines, page_width, size_to_level, body_size):
 def _extract_page_range_worker(args):
     """Runs in a worker process: open the PDF independently (fitz page/doc
     objects can't cross process boundaries) and extract just this slice of
-    pages, returning plain picklable data."""
+    pages, returning plain picklable data -- (lines, width, height) per page.
+    Height is carried because running-head detection reasons about where a
+    line sits relative to the page, not just its absolute coordinates."""
     pdf_path, start, end, use_ocr = args
     doc = fitz.open(pdf_path)
-    return [(extract_lines_or_ocr(doc[i], use_ocr), doc[i].rect.width) for i in range(start, end)]
+    return [(extract_lines_or_ocr(doc[i], use_ocr), doc[i].rect.width, doc[i].rect.height)
+            for i in range(start, end)]
 
 
 def _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=True, first=0, last=None):
@@ -627,7 +630,7 @@ def _convert_all_parallel(ex, page_data, size_to_level, body_size):
     print(f"Converting {total} page(s)...")
     futures = {
         ex.submit(_convert_page_worker, (lines, width, size_to_level, body_size)): i
-        for i, (lines, width) in enumerate(page_data)
+        for i, (lines, width, _height) in enumerate(page_data)
     }
     results = [None] * total
     done = 0
@@ -686,7 +689,7 @@ def _convert_all_parallel_multi(ex, page_data_by_file, stats_by_file):
     futures = {}
     for pdf_path, page_data in page_data_by_file.items():
         body_size, size_to_level = stats_by_file[pdf_path]
-        for idx, (lines, width) in enumerate(page_data):
+        for idx, (lines, width, _height) in enumerate(page_data):
             fut = ex.submit(_convert_page_worker, (lines, width, size_to_level, body_size))
             futures[fut] = (pdf_path, idx)
 
@@ -771,6 +774,11 @@ def output_is_current(md_path, crc32, options):
         if wanted not in fm.get("section_title", "").lower():
             return False
 
+    # Content options change the body, so an output produced under
+    # different ones isn't the file this run would write either.
+    if (fm.get("removed_running_heads") is not None) != options.get("strip_running_heads", False):
+        return False
+
     if scope == "pages":
         source_pages = fm.get("source_pages", "")
         if not source_pages.isdigit():
@@ -787,6 +795,112 @@ def output_is_current(md_path, crc32, options):
             return False
 
     return True
+
+
+MARGIN_BAND_RATIO = 0.12        # top/bottom slice of the page a running head
+                                 # or footer has to sit inside
+MARGIN_DRIFT_TOLERANCE = 0.02    # how much its vertical position may wander
+                                 # between pages, as a fraction of page height
+RUNNING_HEAD_MIN_PAGES = 5       # below this, "appears on most pages" means
+                                 # nothing -- see detect_repeated_margins
+RUNNING_HEAD_THRESHOLD = 0.6     # fraction of pages a line must appear on
+
+DIGIT_RUN_RE = re.compile(r"\d+")
+
+
+def _margin_key(text):
+    """Normalised form for comparing a line against the same line on other
+    pages: runs of digits collapse to a placeholder, so "Page 12 of 300" and
+    "Page 13 of 300" count as one recurring line rather than 300 unique
+    ones. Comparison happens on this form; what gets dropped is the original
+    line."""
+    return DIGIT_RUN_RE.sub("#", " ".join(text.split()).lower())
+
+
+def _margin_candidates(lines, page_height):
+    """The lines on one page that could be a running head or footer: the
+    topmost line if it sits inside the top band, and the bottommost if it
+    sits inside the bottom band.
+
+    Position in the band isn't enough on its own -- on a densely set page the
+    first line of body text can fall inside it too, and body text that
+    happens to be templated ("Section 1 covers...", "Section 2 covers...")
+    normalises to the same key on every page and would otherwise clear the
+    frequency test as well. A running head is by construction the outermost
+    thing on the page; requiring that keeps the whole class of near-miss body
+    lines out of the candidate set to begin with."""
+    if not lines or not page_height:
+        return []
+    top = min(lines, key=lambda l: l["bbox"][1])
+    bottom = max(lines, key=lambda l: l["bbox"][3])
+    candidates = []
+    if top["bbox"][1] / page_height <= MARGIN_BAND_RATIO:
+        candidates.append(top)
+    if bottom is not top and bottom["bbox"][3] / page_height >= 1 - MARGIN_BAND_RATIO:
+        candidates.append(bottom)
+    return candidates
+
+
+def detect_repeated_margins(page_data, page_count, threshold=RUNNING_HEAD_THRESHOLD):
+    """Identify lines that recur near the top or bottom margin on a majority
+    of pages -- running heads and footers. Returns the set of normalised
+    texts to drop.
+
+    Purely positional and frequency-based, with three cumulative conditions:
+    the line is the outermost one inside the page's top or bottom band (see
+    _margin_candidates), its normalised text appears there on at least
+    `threshold` of the pages, and its vertical position barely moves between
+    those pages. Content is never consulted, so nothing here depends on
+    recognising a particular document family.
+
+    Below RUNNING_HEAD_MIN_PAGES pages this returns nothing at all: "appears
+    on 2 of 3 pages" is not evidence of anything, and acting on it would
+    delete real content on short documents."""
+    if page_count < RUNNING_HEAD_MIN_PAGES:
+        return set()
+
+    seen = {}  # normalised text -> [(page index, relative y position)]
+    for index, (lines, _width, height) in enumerate(page_data):
+        for line in _margin_candidates(lines, height):
+            seen.setdefault(_margin_key(line["text"]), []).append((index, line["bbox"][1] / height))
+
+    drop = set()
+    for key, occurrences in seen.items():
+        pages = {index for index, _y in occurrences}
+        if len(pages) < threshold * page_count:
+            continue
+        positions = [y for _index, y in occurrences]
+        if max(positions) - min(positions) > MARGIN_DRIFT_TOLERANCE:
+            continue
+        drop.add(key)
+    return drop
+
+
+def strip_repeated_margins(page_data, drop_keys, size_to_level, body_size):
+    """Remove the detected running heads and footers, and report which ones
+    were actually removed.
+
+    A line that would be classified as a heading is kept regardless of how
+    often it repeats. A chapter title reprinted at the top of every page is
+    noise, but a genuine heading that happens to start near the top margin is
+    not, and no positional test can tell them apart -- so the ambiguous case
+    keeps the content. Being verbose costs tokens; being lossy costs
+    correctness, and only one of those is recoverable."""
+    cleaned = []
+    removed = set()
+    for lines, width, height in page_data:
+        candidates = _margin_candidates(lines, height)
+        kept = []
+        for line in lines:
+            key = _margin_key(line["text"])
+            if (key in drop_keys
+                    and any(line is candidate for candidate in candidates)
+                    and classify_heading_level(line, size_to_level, body_size) is None):
+                removed.add(key)
+                continue
+            kept.append(line)
+        cleaned.append((kept, width, height))
+    return cleaned, removed
 
 
 def _add_page_markers(per_page_chunks, first_page=1):
@@ -847,16 +961,20 @@ class ScopeError(Exception):
     whether to exit (single file) or move on to the next file (folder mode)."""
 
 
-def _base_fields(pdf_path, crc32, page_count):
-    """The front-matter fields every output carries, scoped or not. Their
-    count also fixes where the body starts in a *full* conversion, which is
-    the line numbering the Contents block always reports."""
+def _base_fields(pdf_path, crc32, page_count, content_fields=()):
+    """The front-matter fields every output carries, scoped or not, plus any
+    fields describing how the body itself was produced.
+
+    Content fields belong here rather than alongside the scope fields because
+    they'd be present in a full conversion done with the same options too --
+    so they legitimately shift where the body starts, and the Contents
+    block's line numbers have to account for them. Scope fields don't."""
     return [
         f"source_pdf: {os.path.abspath(pdf_path)}",
         f"source_crc32: {crc32}",
         f"source_pages: {page_count}",
         f"converted_at: {datetime.datetime.now().isoformat(timespec='seconds')}",
-    ]
+    ] + list(content_fields)
 
 
 def _front_matter(fields):
@@ -887,9 +1005,9 @@ def _toc_block(headings, offset):
     return "\n".join(lines)
 
 
-def build_document(doc_out, pdf_path, crc32, page_count, scope_fields=()):
+def build_document(doc_out, pdf_path, crc32, page_count, scope_fields=(), content_fields=()):
     """Assemble front matter + a line-numbered Contents block + the body."""
-    base = _base_fields(pdf_path, crc32, page_count)
+    base = _base_fields(pdf_path, crc32, page_count, content_fields)
     front_matter = _front_matter(base + list(scope_fields))
 
     headings = collect_headings(doc_out)
@@ -1012,7 +1130,7 @@ def slice_section(doc_out, section_title, include_subsections=True):
     return chunks, start_line, end_line, title
 
 
-def build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields):
+def build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields, content_fields=()):
     """Front matter + a slice of the body, with no Contents block.
 
     A scoped output is already narrowed to one named section or page range,
@@ -1020,16 +1138,17 @@ def build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields):
     numbering next to `section_source_lines` / `page_range` would only raise
     the question of which document a given line number addresses -- the one
     thing --toc-only's numbering is careful to answer."""
-    base = _base_fields(pdf_path, crc32, page_count)
+    base = _base_fields(pdf_path, crc32, page_count, content_fields)
     return _front_matter(base + scope_fields) + "\n\n" + "\n\n".join(chunks) + "\n"
 
 
 def build_section_document(doc_out, pdf_path, crc32, page_count, section_title,
-                           include_subsections=True):
+                           include_subsections=True, content_fields=()):
     chunks, start_line, end_line, title = slice_section(
         doc_out, section_title, include_subsections=include_subsections
     )
-    offset = _body_offset(len(_base_fields(pdf_path, crc32, page_count)), len(collect_headings(doc_out)))
+    offset = _body_offset(len(_base_fields(pdf_path, crc32, page_count, content_fields)),
+                          len(collect_headings(doc_out)))
     scope_fields = [
         "content_scope: section",
         f"section_title: {title}",
@@ -1037,10 +1156,10 @@ def build_section_document(doc_out, pdf_path, crc32, page_count, section_title,
         # which part of the document they have -- and which part they don't.
         f"section_source_lines: {start_line + offset}-{end_line + offset}",
     ]
-    return build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields)
+    return build_scoped_document(chunks, pdf_path, crc32, page_count, scope_fields, content_fields)
 
 
-def build_toc_only_document(doc_out, pdf_path, crc32, page_count):
+def build_toc_only_document(doc_out, pdf_path, crc32, page_count, content_fields=()):
     """Same front matter + Contents block as a full conversion, but with the
     body omitted -- an index of a long document for a fraction of its size.
 
@@ -1052,19 +1171,19 @@ def build_toc_only_document(doc_out, pdf_path, crc32, page_count):
     if not headings:
         raise ScopeError("no headings detected; --toc-only would produce an empty index")
 
-    base = _base_fields(pdf_path, crc32, page_count)
+    base = _base_fields(pdf_path, crc32, page_count, content_fields)
     front_matter = _front_matter(base + ["content_scope: toc-only"])
     offset = _body_offset(len(base), len(headings))
     return front_matter + "\n\n" + _toc_block(headings, offset) + "\n"
 
 
 def _warn_if_ocr_unavailable(pdf_path, page_count, use_ocr, page_data):
-    if use_ocr and page_count > 0 and not tesseract_available() and not any(lines for lines, _ in page_data):
+    if use_ocr and page_count > 0 and not tesseract_available() and not any(lines for lines, _w, _h in page_data):
         print(f"{pdf_path}: {TESSERACT_INSTALL_HINT}", file=sys.stderr)
 
 
 def _compute_global_stats(page_data):
-    all_lines = [l for lines, _ in page_data for l in lines]
+    all_lines = [l for lines, _w, _h in page_data for l in lines]
     body_size = compute_body_size(all_lines)
     size_to_level = compute_heading_levels(all_lines, body_size)
     return body_size, size_to_level
@@ -1117,6 +1236,22 @@ def resolve_page_range(spec, page_count, warn=True):
         print(f"--pages ends at {last}, past the document's {page_count} page(s); clamping",
               file=sys.stderr)
     return first, min(last, page_count)
+
+
+def _apply_running_head_stripping(page_data, selected, size_to_level, body_size, options):
+    """Detect running heads over every page that was extracted, then strip
+    them from the pages actually being converted.
+
+    Detection deliberately looks wider than the conversion does: a --pages
+    slice of five pages has no way to tell a running head from ordinary
+    repetition, while the document it came from does."""
+    if not options.get("strip_running_heads"):
+        return selected, ()
+    drop_keys = detect_repeated_margins(page_data, len(page_data))
+    cleaned, removed = strip_repeated_margins(selected, drop_keys, size_to_level, body_size)
+    if removed:
+        print(f"Removed {len(removed)} repeated header/footer line(s) from the margins")
+    return cleaned, removed
 
 
 def scope_suffix(options):
@@ -1177,21 +1312,25 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
             _warn_if_ocr_unavailable(pdf_path, extract_span, use_ocr, page_data)
             body_size, size_to_level = _compute_global_stats(page_data)
             selected = page_data[first_page - 1 - extract_first:last_page - extract_first]
+            selected, removed_margins = _apply_running_head_stripping(
+                page_data, selected, size_to_level, body_size, options)
             per_page_chunks = _convert_all_parallel(ex, selected, size_to_level, body_size)
     else:
         print(f"Extracting {extract_span} page(s)...")
         page_data = []
         for i in range(extract_first, extract_last):
             page = doc[i]
-            page_data.append((extract_lines_or_ocr(page, use_ocr), page.rect.width))
+            page_data.append((extract_lines_or_ocr(page, use_ocr), page.rect.width, page.rect.height))
             print(f"  extracted page {i + 1}/{page_count}")
         _warn_if_ocr_unavailable(pdf_path, extract_span, use_ocr, page_data)
         body_size, size_to_level = _compute_global_stats(page_data)
         selected = page_data[first_page - 1 - extract_first:last_page - extract_first]
+        selected, removed_margins = _apply_running_head_stripping(
+            page_data, selected, size_to_level, body_size, options)
         print(f"Converting {len(selected)} page(s)...")
         per_page_chunks = []
         milestone = max(1, len(selected) // 10)
-        for i, (lines, width) in enumerate(selected):
+        for i, (lines, width, _height) in enumerate(selected):
             per_page_chunks.append(convert_lines_to_markdown(lines, width, size_to_level, body_size))
             if (i + 1) % milestone == 0 or i + 1 == len(selected):
                 print(f"  converted {i + 1}/{len(selected)} pages")
@@ -1199,29 +1338,43 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
     doc_out = _add_page_markers(per_page_chunks, first_page=first_page)
 
     _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options,
-                    page_range=(first_page, last_page))
+                    page_range=(first_page, last_page), removed_margins=removed_margins)
     return out_path, True
 
 
-def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None, page_range=None):
+def content_fields(options, removed_margins=()):
+    """Front-matter fields recording how the body was produced -- present
+    only when the run departed from the defaults, so an ordinary conversion's
+    front matter is exactly what it always was."""
+    fields = []
+    if options.get("strip_running_heads"):
+        fields.append(f"removed_running_heads: {len(removed_margins)}")
+    return fields
+
+
+def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None,
+                    page_range=None, removed_margins=()):
     options = options or {}
     scope = options.get("scope", "full")
+    fields = content_fields(options, removed_margins)
     if scope == "toc-only":
-        markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count)
+        markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count, fields)
     elif scope == "pages":
         first, last = page_range
         markdown = build_scoped_document(
             doc_out, pdf_path, crc32, page_count,
             ["content_scope: pages", f"page_range: {first}-{last}"],
+            fields,
         )
     elif scope == "section":
         markdown = build_section_document(
             doc_out, pdf_path, crc32, page_count,
             options["section_title"],
             include_subsections=options.get("subsections", True),
+            content_fields=fields,
         )
     else:
-        markdown = build_document(doc_out, pdf_path, crc32, page_count)
+        markdown = build_document(doc_out, pdf_path, crc32, page_count, content_fields=fields)
     with open(out_path, "w") as f:
         f.write(markdown)
 
@@ -1382,7 +1535,7 @@ def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, u
 
 
 BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only",
-              "--no-subsections", "--fast-stats")
+              "--no-subsections", "--fast-stats", "--strip-running-heads")
 VALUE_FLAGS = ("--jobs", "--section", "--pages")
 SCOPE_FLAGS = ("--toc-only", "--section", "--pages")  # mutually exclusive
 
@@ -1416,6 +1569,11 @@ USAGE = (
     "                 heading levels match a full conversion; --fast-stats\n"
     "                 measures them over the requested pages only -- faster,\n"
     "                 especially with OCR, but the levels can differ)\n"
+    "  Trim margins: add --strip-running-heads to any conversion\n"
+    "                (drops lines that repeat in the top/bottom margin of most\n"
+    "                 pages -- running heads and footers. Off by default: it\n"
+    "                 removes content on a heuristic. Never applied to a line\n"
+    "                 that reads as a heading, and a no-op below 5 pages)\n"
     "  List cache:   pdf_to_markdown.py --list-cache <folder> [--recursive]\n"
     "                (reports every already-converted .md in <folder> --\n"
     "                 source PDF page count, last-read date, and whether\n"
@@ -1470,7 +1628,10 @@ def main():
         print(f"{' and '.join(requested_scopes)} are mutually exclusive", file=sys.stderr)
         sys.exit(1)
 
-    options = {"fast_stats": flags["--fast-stats"]}
+    options = {
+        "fast_stats": flags["--fast-stats"],
+        "strip_running_heads": flags["--strip-running-heads"],
+    }
     if flags["--toc-only"]:
         options["scope"] = "toc-only"
     if "--section" in flags:

@@ -105,6 +105,21 @@ def make_running_heads(path, pages=8):
     _save(doc, path)
 
 
+def make_plain_long(path, pages=8):
+    """8 pages of the same shape as running_heads.pdf but with nothing
+    repeated in the margins -- the control case, where running-head detection
+    must find nothing at all."""
+    doc = _new_doc()
+    for n in range(1, pages + 1):
+        page = doc.new_page()
+        _write_lines(page, [
+            (f"Chapter {n}", H2_SIZE),
+            (f"Section {n} covers routine operation of the unit.", BODY_SIZE),
+            (f"Follow procedure {n} exactly as written before servicing.", BODY_SIZE),
+        ], top=TOP)
+    _save(doc, path)
+
+
 def make_no_headings(path):
     """2 pages of uniform body text -- nothing clears the heading threshold."""
     doc = _new_doc()
@@ -122,6 +137,7 @@ def build_all(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     make_simple(os.path.join(out_dir, "simple.pdf"))
     make_running_heads(os.path.join(out_dir, "running_heads.pdf"))
+    make_plain_long(os.path.join(out_dir, "plain_long.pdf"))
     make_no_headings(os.path.join(out_dir, "no_headings.pdf"))
     return out_dir
 
