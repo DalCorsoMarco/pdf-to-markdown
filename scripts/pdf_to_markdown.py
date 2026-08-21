@@ -778,6 +778,8 @@ def output_is_current(md_path, crc32, options):
     # different ones isn't the file this run would write either.
     if (fm.get("removed_running_heads") is not None) != options.get("strip_running_heads", False):
         return False
+    if (fm.get("page_markers") == "false") != (not options.get("page_markers", True)):
+        return False
 
     if scope == "split" and fm.get("split_level") != str(options.get("split_level", 1)):
         return False
@@ -957,6 +959,25 @@ def collect_headings(doc_out):
     return headings
 
 
+def strip_page_markers(doc_out):
+    return [chunk for chunk in doc_out if not PAGE_MARKER_RE.match(chunk)]
+
+
+def collect_headings_unmarked(doc_out):
+    """Headings for a body whose page markers have been removed: line numbers
+    measured on the stripped body, but the source page still taken from the
+    marked-up one.
+
+    Suppressing the markers is about the body's bulk, not about throwing the
+    provenance away -- the Contents block keeps reporting which page each
+    heading starts on, so coarse-grained traceability survives even though
+    per-paragraph traceability doesn't."""
+    marked = collect_headings(doc_out)
+    unmarked = collect_headings(strip_page_markers(doc_out))
+    return [(level, text, line_no, page)
+            for (level, text, line_no, _none), (_l, _t, _ln, page) in zip(unmarked, marked)]
+
+
 class ScopeError(Exception):
     """A scoped conversion (--toc-only, --section, ...) can't be satisfied for
     this document -- e.g. no headings to index, or a section title that
@@ -1008,13 +1029,14 @@ def _toc_block(headings, offset):
     return "\n".join(lines)
 
 
-def build_document(doc_out, pdf_path, crc32, page_count, scope_fields=(), content_fields=()):
+def build_document(doc_out, pdf_path, crc32, page_count, scope_fields=(), content_fields=(),
+                   page_markers=True):
     """Assemble front matter + a line-numbered Contents block + the body."""
     base = _base_fields(pdf_path, crc32, page_count, content_fields)
     front_matter = _front_matter(base + list(scope_fields))
 
-    headings = collect_headings(doc_out)
-    body_text = "\n\n".join(doc_out)
+    headings = collect_headings(doc_out) if page_markers else collect_headings_unmarked(doc_out)
+    body_text = "\n\n".join(doc_out if page_markers else strip_page_markers(doc_out))
 
     if not headings:
         return front_matter + "\n\n" + body_text + "\n"
@@ -1278,7 +1300,8 @@ def build_split_documents(doc_out, pdf_path, crc32, page_count, split_level=1, c
     return files
 
 
-def build_toc_only_document(doc_out, pdf_path, crc32, page_count, content_fields=()):
+def build_toc_only_document(doc_out, pdf_path, crc32, page_count, content_fields=(),
+                            page_markers=True):
     """Same front matter + Contents block as a full conversion, but with the
     body omitted -- an index of a long document for a fraction of its size.
 
@@ -1286,7 +1309,7 @@ def build_toc_only_document(doc_out, pdf_path, crc32, page_count, content_fields
     headings would have in the *full* conversion, not to positions in this
     much shorter file, so an index read now still addresses a full or
     sectioned conversion produced later."""
-    headings = collect_headings(doc_out)
+    headings = collect_headings(doc_out) if page_markers else collect_headings_unmarked(doc_out)
     if not headings:
         raise ScopeError("no headings detected; --toc-only would produce an empty index")
 
@@ -1478,6 +1501,8 @@ def content_fields(options, removed_margins=()):
     only when the run departed from the defaults, so an ordinary conversion's
     front matter is exactly what it always was."""
     fields = []
+    if not options.get("page_markers", True):
+        fields.append("page_markers: false")
     if options.get("strip_running_heads"):
         fields.append(f"removed_running_heads: {len(removed_margins)}")
     return fields
@@ -1488,8 +1513,16 @@ def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None
     options = options or {}
     scope = options.get("scope", "full")
     fields = content_fields(options, removed_margins)
+    page_markers = options.get("page_markers", True)
+    if not page_markers and scope in ("section", "pages", "split"):
+        # These outputs carry no Contents block, so there's no page column
+        # that would need the markers to survive -- strip them up front and
+        # every line number recorded downstream (section_source_lines, the
+        # split index) is measured against the same body the reader gets.
+        doc_out = strip_page_markers(doc_out)
     if scope == "toc-only":
-        markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count, fields)
+        markdown = build_toc_only_document(doc_out, pdf_path, crc32, page_count, fields,
+                                           page_markers=page_markers)
     elif scope == "pages":
         first, last = page_range
         markdown = build_scoped_document(
@@ -1508,7 +1541,8 @@ def _write_markdown(doc_out, pdf_path, crc32, out_path, page_count, options=None
         _write_split(doc_out, pdf_path, crc32, out_path, page_count, options, fields)
         return
     else:
-        markdown = build_document(doc_out, pdf_path, crc32, page_count, content_fields=fields)
+        markdown = build_document(doc_out, pdf_path, crc32, page_count, content_fields=fields,
+                                  page_markers=page_markers)
     with open(out_path, "w") as f:
         f.write(markdown)
 
@@ -1680,7 +1714,8 @@ def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, u
 
 
 BOOL_FLAGS = ("--recursive", "--force", "--no-ocr", "--list-cache", "--toc-only",
-              "--no-subsections", "--fast-stats", "--strip-running-heads", "--split")
+              "--no-subsections", "--fast-stats", "--strip-running-heads", "--split",
+              "--no-page-markers")
 VALUE_FLAGS = ("--jobs", "--section", "--pages", "--split-level")
 SCOPE_FLAGS = ("--toc-only", "--section", "--pages", "--split")  # mutually exclusive
 
@@ -1720,6 +1755,11 @@ USAGE = (
     "                 section, each entry carrying the line it starts on in that\n"
     "                 file. --split-level 2 also cuts on ## headings. Cuts follow\n"
     "                 the document's headings, never a size budget)\n"
+    "  Drop markers: add --no-page-markers to any conversion\n"
+    "                (omits the <!-- page N --> comments, ~8-10 tokens each.\n"
+    "                 The Contents block still reports each heading's source\n"
+    "                 page, so coarse provenance survives; per-paragraph\n"
+    "                 provenance does not)\n"
     "  Trim margins: add --strip-running-heads to any conversion\n"
     "                (drops lines that repeat in the top/bottom margin of most\n"
     "                 pages -- running heads and footers. Off by default: it\n"
@@ -1782,6 +1822,7 @@ def main():
     options = {
         "fast_stats": flags["--fast-stats"],
         "strip_running_heads": flags["--strip-running-heads"],
+        "page_markers": not flags["--no-page-markers"],
     }
     if flags["--toc-only"]:
         options["scope"] = "toc-only"

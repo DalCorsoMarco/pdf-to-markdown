@@ -510,6 +510,58 @@ def test_stripping_keeps_contents_line_numbers_honest(work):
 
 
 # --------------------------------------------------------------------------
+# --no-page-markers
+# --------------------------------------------------------------------------
+
+@test
+def test_no_page_markers_keeps_the_contents_pages(work):
+    pdf = os.path.join(work, "simple.pdf")
+    plain = os.path.join(work, "plain.md")
+    bare = os.path.join(work, "bare.md")
+    run_ok(pdf, plain)
+    run_ok(pdf, bare, "--no-page-markers")
+
+    out = read(bare)
+    assert "<!-- page" not in out, out
+    assert "page_markers: false" in out, out
+    # Coarse provenance survives: the Contents block still names the pages.
+    assert re.search(r"- Specifications \(line \d+, page 2\)", out), contents_block(out)
+    assert content_chunks(read(plain)) == content_chunks(out), "content changed, not just markers"
+
+
+@test
+def test_no_page_markers_line_numbers_are_still_right(work):
+    out = os.path.join(work, "bare.md")
+    run_ok(os.path.join(work, "simple.pdf"), out, "--no-page-markers")
+    markdown = read(out)
+    lines = markdown.splitlines()
+    for entry in re.finditer(r"- +(.+?) \(line (\d+),", markdown):
+        title, line_no = entry.group(1).strip(), int(entry.group(2))
+        assert lines[line_no - 1].lstrip("#").strip() == title, (
+            f"Contents points at line {line_no} for {title!r}, which holds "
+            f"{lines[line_no - 1]!r}"
+        )
+
+
+@test
+def test_no_page_markers_applies_to_sections_too(work):
+    run_ok(os.path.join(work, "simple.pdf"), "--section", "Specifications", "--no-page-markers")
+    out = read(os.path.join(work, "simple.specifications.md"))
+    assert "<!-- page" not in out, out
+    assert "## Specifications" in out
+
+
+@test
+def test_page_markers_are_part_of_cache_identity(work):
+    pdf = os.path.join(work, "simple.pdf")
+    out = os.path.join(work, "same-name.md")
+    run_ok(pdf, out, "--no-page-markers")
+    proc = run_ok(pdf, out)
+    assert "Up to date" not in proc.stdout, proc.stdout
+    assert "<!-- page 1 -->" in read(out)
+
+
+# --------------------------------------------------------------------------
 # Cache: CRC32 alone isn't identity any more
 # --------------------------------------------------------------------------
 
