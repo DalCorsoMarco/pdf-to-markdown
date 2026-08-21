@@ -755,6 +755,29 @@ def _add_page_markers(per_page_chunks):
     return doc_out
 
 
+def collect_headings(doc_out):
+    """Walk the assembled body chunks and return the heading list the
+    Contents block is built from: (level, text, line_within_body, page) per
+    heading, plus the page each one starts on, tracked from the `<!-- page N
+    -->` markers interleaved into the same chunk list.
+
+    Line numbers are 1-based *within the body alone*; the caller shifts them
+    by however many lines the front matter and Contents block end up
+    occupying above it."""
+    headings = []
+    line_no = 1
+    current_page = None
+    for chunk in doc_out:
+        page_match = PAGE_MARKER_RE.match(chunk)
+        if page_match:
+            current_page = int(page_match.group(1))
+        m = HEADING_RE.match(chunk)
+        if m:
+            headings.append((len(m.group(1)), m.group(2), line_no, current_page))
+        line_no += chunk.count("\n") + 1 + 1  # chunk's own lines + trailing blank separator
+    return headings
+
+
 def build_document(doc_out, pdf_path, crc32, page_count):
     """Assemble front matter + a line-numbered Contents block + the body."""
     front_matter = (
@@ -766,18 +789,7 @@ def build_document(doc_out, pdf_path, crc32, page_count):
         "---"
     )
 
-    headings = []  # (level, text, line_within_body, page)
-    line_no = 1
-    current_page = None
-    for chunk in doc_out:
-        page_match = PAGE_MARKER_RE.match(chunk)
-        if page_match:
-            current_page = int(page_match.group(1))
-        m = HEADING_RE.match(chunk)
-        if m:
-            headings.append((len(m.group(1)), m.group(2), line_no, current_page))
-        line_no += chunk.count("\n") + 1 + 1  # chunk's own lines + trailing blank separator
-
+    headings = collect_headings(doc_out)
     body_text = "\n\n".join(doc_out)
 
     if not headings:
