@@ -312,8 +312,17 @@ This repo doubles as its own single-plugin marketplace, via
 /plugin install pdf-to-markdown@pdf-to-markdown-repo
 ```
 
-Run both from inside Claude Code. Update later with
-`/plugin marketplace update pdf-to-markdown-repo`.
+Run both from inside Claude Code.
+
+> [!IMPORTANT]
+> **This pins the skill to the commit it was installed at.** New commits
+> pushed to this repo do **not** reach an install made this way on their
+> own — you get a frozen snapshot, not a live copy. To pick up updates:
+> ```
+> /plugin marketplace update pdf-to-markdown-repo   # refresh what's available
+> /plugin update pdf-to-markdown                    # actually update your install
+> ```
+> then restart Claude Code — the update only applies after a restart.
 
 ### Option B: manual clone
 
@@ -339,6 +348,11 @@ picked up immediately — no restart needed. The one exception: if
 `~/.claude/skills/` doesn't exist yet on your machine and this is the first
 skill you're adding, restart Claude Code once after creating it so it
 starts watching the new folder.
+
+Because this is a live git clone rather than a pinned install, it's the
+opposite of Option A: `git pull` inside the cloned folder is all it takes
+to get the latest commits, and — being a plain file change in a watched
+folder — it applies immediately, no restart needed either.
 
 > [!TIP]
 > To confirm it's there, just ask Claude directly — *"what skills are
