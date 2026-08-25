@@ -158,6 +158,32 @@ every page converts faster than this.
 >   cost left. That's a different measurement — see
 >   [Reading cost](#reading-cost-what-the-scoping-options-save) below.
 
+### `--jobs` on a real 322-page document
+
+The table above uses short documents, too small to show what page-level
+parallelism actually buys on something long. Measured on a real 322-page
+PDF (a full rulebook, ~98MB) on the same **Apple M4, 10 cores**, same
+`time` methodology:
+
+| Mode | Wall-clock |
+|---|---|
+| `--jobs 1` (sequential, one process) | ~30.8s |
+| default (`--jobs` = 10, the CPU count) | ~5.9s |
+
+**~5.2x faster**, and the two runs' output is byte-for-byte identical
+aside from the front matter's timestamp — parallelizing doesn't change
+what gets extracted, only how long it takes.
+
+> [!NOTE]
+> This particular source PDF has a broken glyph-to-Unicode mapping in its
+> own embedded font (visible as substitutions like "levei" for "level" and
+> "OUNGEONS" for "DUNGEONS" in the output) — the "real text layer can
+> still come out garbled" limitation described below. That's a defect in
+> the source file, not something `--jobs` or this script caused, and it
+> doesn't affect the timing comparison above: extraction speed and
+> byte-identical parallel output don't depend on whether the recovered
+> text is legible.
+
 ## Reading cost: what the scoping options save
 
 The table above is about producing the Markdown. This one is about what a
