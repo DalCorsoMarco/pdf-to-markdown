@@ -120,7 +120,8 @@ guaranteed ratio. Both columns below are the actual cost of reading the PDF
 and producing the Markdown, measured the same way for each: "reads the PDF
 directly" is a fresh, isolated agent transcribing the PDF's pages as
 images; "uses this skill" is the script itself, timed with `time` on an
-**Apple M4, 10 cores** (single-process, `--jobs 1`, the default), averaged
+**Apple M4, 10 cores** (single-process, `--jobs 1`, forced for a clean
+baseline), averaged
 over 3 runs. Wall-clock times are naturally tied to this hardware — slower
 or faster on different CPUs — while the token counts and the "0 tokens"
 result aren't, since they don't depend on the machine running the script.
@@ -288,10 +289,11 @@ a heuristic, and a heuristic that's wrong is wrong silently.
   date, and whether it's still up to date — without converting anything.
 - **Single file or whole folders**, optionally recursive, with per-file
   failure isolation (one bad PDF doesn't stop a batch).
-- **Multi-process speedup** (`--jobs N`) for long documents — splits a
-  PDF's pages across N worker processes. Real processes, not threads
-  (Python's GIL makes threads useless for this CPU-bound work). Off by
-  default; output is byte-identical either way.
+- **Multi-process by default** (`--jobs`, defaults to the machine's CPU
+  count) — splits a PDF's pages across worker processes. Real processes,
+  not threads (Python's GIL makes threads useless for this CPU-bound
+  work). `--jobs 1` forces sequential; output is byte-identical either
+  way.
 - **OCR fallback for scanned pages** — pages with no real text layer at all
   are run through local OCR (Tesseract) automatically, only when needed.
   Pages with real text never pay for this.
@@ -471,6 +473,12 @@ each `.md` is written next to its source PDF. With it, all outputs go there
 instead, mirroring the subfolder structure. Add `--recursive` to also
 descend into subfolders.
 
+For a question that spans several of the converted files rather than any
+one of them, pipe the output folder into the
+[graphify](https://github.com/Graphify-Labs/graphify) skill
+(`/graphify folder/`) to build a queryable knowledge graph instead of
+reading every file in full.
+
 Both modes print progress as they go — which page is being extracted,
 which is being converted, and a final `Wrote: ...` per file — instead of
 staying silent until the whole run finishes. Useful both at a terminal and
@@ -519,7 +527,7 @@ also exposed as `/pdf-to-markdown:list-cache <folder>`.
 | Flag | Effect |
 |---|---|
 | `--force` | Reconvert even if the PDF's CRC32 and scope already match the existing `.md` |
-| `--jobs N` | Split a PDF's pages across N worker processes (default: 1, sequential) |
+| `--jobs N` | Split a PDF's pages across N worker processes (default: CPU count; `--jobs 1` forces sequential) |
 | `--no-ocr` | Skip the OCR fallback entirely, even for pages with no text layer |
 | `--list-cache` | List already-converted files instead of converting (see above) |
 | `--toc-only` | Write only the Contents block — an index of a long document |
