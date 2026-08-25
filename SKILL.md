@@ -94,6 +94,16 @@ Either way, that's the right default unless the user asks for the output
 somewhere else -- just run the command and report the path(s), there's
 nothing else to do.
 
+**Cross-document questions:** the folder mode above gives one flat `.md`
+per PDF -- fine for a question about any single document, but a question
+that spans several of them (a reference buried in one file, a theme that
+cuts across all N) means reading every file in full just to find the
+connection. For that case, running `graphify <output_folder>` (see the
+`graphify` skill) builds a queryable knowledge graph over the converted
+Markdown instead. Reach for it only when the question is genuinely
+cross-document -- for anything scoped to one file, the Contents-block/grep
+approach above is cheaper.
+
 ## Long documents: index first, then one section
 
 Converting a PDF costs nothing. *Reading* the result does, and on a long
@@ -235,15 +245,14 @@ call with no commentary.
 
 ## Speeding up long documents: --jobs N
 
-By default (`--jobs 1`, unchanged) every page is processed one after another
-in a single process. Pass `--jobs N` to split a document's pages across N
-worker processes instead -- real OS processes, not threads, since Python's
-GIL means threads wouldn't actually speed up this CPU-bound text/regex work.
-Output is byte-for-byte identical either way (aside from the front matter's
-timestamp); only wall-clock time changes. It mainly pays off on longer
-documents -- a 2-page sheet isn't worth the process-startup overhead, an
-80-page manual is. Leave it at the default unless the user asks for speed or
-you're converting something long enough that it matters.
+By default `--jobs` is the machine's CPU count, splitting a document's pages
+across that many worker processes -- real OS processes, not threads, since
+Python's GIL means threads wouldn't actually speed up this CPU-bound
+text/regex work. A short document (one page, or `extract_span` of 1) still
+runs single-process regardless, since there's nothing to split. Output is
+byte-for-byte identical no matter how many workers ran (aside from the front
+matter's timestamp); only wall-clock time changes. Pass `--jobs 1` to force
+single-process, or `--jobs N` for a specific count.
 
 ## The Contents block: navigating without reading everything
 

@@ -99,8 +99,8 @@ date with that PDF's current CRC32. Pure lookup, no conversion happens. The
 scope column matters because one PDF can now have several outputs (a full
 conversion, an index, a section); without it they'd read as duplicates.
 
---jobs N (default 1, i.e. single-process/sequential): splits work across N
-worker processes instead of handling it one piece at a time. Real
+--jobs N (default: CPU count): splits work across N worker processes
+instead of handling it one piece at a time. Real
 processes, not threads -- Python's GIL means threads wouldn't actually
 speed up this CPU-bound text/regex work, so processes are what deliver the
 speedup --jobs is for. Output is byte-for-byte identical to --jobs 1
@@ -1855,7 +1855,7 @@ def main():
     force = flags["--force"]
     use_ocr = not flags["--no-ocr"]
 
-    jobs = 1
+    jobs = os.cpu_count() or 1
     if "--jobs" in flags:
         try:
             jobs = max(1, int(flags["--jobs"]))
