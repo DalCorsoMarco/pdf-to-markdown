@@ -618,25 +618,11 @@ def _extract_page_range_worker(args):
 
 def _extract_all_parallel(ex, pdf_path, page_count, jobs, use_ocr=True, first=0, last=None):
     """Extract pages [first, last) -- the whole document by default -- across
-    `jobs` worker processes. first/last are 0-based indices."""
+    `jobs` worker processes. first/last are 0-based indices. A single-file
+    special case of _extract_all_parallel_multi (one spec, one entry back)."""
     last = page_count if last is None else last
-    span = last - first
-    chunk_size = math.ceil(span / jobs)
-    ranges = [
-        (pdf_path, start, min(start + chunk_size, last), use_ocr)
-        for start in range(first, last, chunk_size)
-    ]
-    print(f"Extracting {span} page(s) across {len(ranges)} worker(s)...")
-    futures = {ex.submit(_extract_page_range_worker, r): r for r in ranges}
-    chunks = []
-    done_pages = 0
-    for fut in as_completed(futures):
-        _, start, end, _ = futures[fut]
-        chunks.append((start, fut.result()))
-        done_pages += end - start
-        print(f"  extracted pages {start + 1}-{end} ({done_pages}/{span} done)")
-    chunks.sort(key=lambda sc: sc[0])  # completion order != page order
-    return [line for _, chunk in chunks for line in chunk]
+    page_data_by_file = _extract_all_parallel_multi(ex, jobs, [(pdf_path, first, last, use_ocr)])
+    return page_data_by_file[pdf_path]
 
 
 def _convert_page_worker(args):
@@ -644,48 +630,39 @@ def _convert_page_worker(args):
     return convert_lines_to_markdown(lines, width, size_to_level, body_size)
 
 
-def _convert_all_parallel(ex, page_data, size_to_level, body_size):
-    total = len(page_data)
-    print(f"Converting {total} page(s)...")
-    futures = {
-        ex.submit(_convert_page_worker, (lines, width, size_to_level, body_size)): i
-        for i, (lines, width, _height) in enumerate(page_data)
-    }
-    results = [None] * total
-    done = 0
-    milestone = max(1, total // 10)
-    for fut in as_completed(futures):
-        idx = futures[fut]
-        results[idx] = fut.result()
-        done += 1
-        if done % milestone == 0 or done == total:
-            print(f"  converted {done}/{total} pages")
-    return results
+def _convert_all_parallel(ex, pdf_path, page_data, size_to_level, body_size):
+    """Single-file special case of _convert_all_parallel_multi (one file's
+    page_data, one entry back)."""
+    chunks_by_file = _convert_all_parallel_multi(
+        ex, {pdf_path: page_data}, {pdf_path: (body_size, size_to_level)})
+    return chunks_by_file[pdf_path]
 
 
 def _extract_all_parallel_multi(ex, jobs, specs):
-    """Folder-mode counterpart of _extract_all_parallel: specs is a list of
-    (pdf_path, page_count, use_ocr) for *several* files, and every file's
-    page-range chunks are submitted to the same shared pool `ex` instead of
-    each file getting its own separate pool. That's what lets one page-heavy
-    or OCR-heavy file among several small ones still soak up most of the
-    available workers -- the small files' handful of chunks finish almost
-    immediately and free their workers for whichever file still has chunks
-    queued, rather than every file being capped at (jobs / file_count)
-    workers regardless of how much work it actually has.
+    """Extract page ranges for one or more files through the same shared
+    worker pool `ex`, instead of each file (or each single-file call) getting
+    its own. That's what lets one page-heavy or OCR-heavy file among several
+    small ones still soak up most of the available workers -- the small
+    files' handful of chunks finish almost immediately and free their
+    workers for whichever file still has chunks queued, rather than every
+    file being capped at (jobs / file_count) workers regardless of how much
+    work it actually has.
+    specs is a list of (pdf_path, first, last, use_ocr); first/last are
+    0-based page indices, extracting [first, last) for that file.
     Returns {pdf_path: page_data}, each page_data in original page order."""
     futures = {}
-    for pdf_path, page_count, use_ocr in specs:
-        file_chunks = max(1, min(jobs, page_count))
-        chunk_size = math.ceil(page_count / file_chunks)
-        for start in range(0, page_count, chunk_size):
-            end = min(start + chunk_size, page_count)
+    for pdf_path, first, last, use_ocr in specs:
+        span = last - first
+        file_chunks = max(1, min(jobs, span))
+        chunk_size = math.ceil(span / file_chunks)
+        for start in range(first, last, chunk_size):
+            end = min(start + chunk_size, last)
             fut = ex.submit(_extract_page_range_worker, (pdf_path, start, end, use_ocr))
             futures[fut] = (pdf_path, start, end)
 
-    total_pages = sum(page_count for _, page_count, _ in specs)
+    total_pages = sum(last - first for _, first, last, _ in specs)
     print(f"Extracting {total_pages} page(s) across {len(specs)} file(s), {jobs} worker(s)...")
-    chunks_by_file = {pdf_path: [] for pdf_path, _, _ in specs}
+    chunks_by_file = {pdf_path: [] for pdf_path, _, _, _ in specs}
     done_pages = 0
     for fut in as_completed(futures):
         pdf_path, start, end = futures[fut]
@@ -701,10 +678,10 @@ def _extract_all_parallel_multi(ex, jobs, specs):
 
 
 def _convert_all_parallel_multi(ex, page_data_by_file, stats_by_file):
-    """Folder-mode counterpart of _convert_all_parallel: every file's
-    per-page conversion tasks share the same pool `ex`, for the same reason
-    extraction does above. stats_by_file is {pdf_path: (body_size,
-    size_to_level)}. Returns {pdf_path: [markdown chunks per page, in order]}."""
+    """Convert one or more files' pages through the same shared worker pool
+    `ex`, for the same reason extraction does above. stats_by_file is
+    {pdf_path: (body_size, size_to_level)}. Returns {pdf_path: [markdown
+    chunks per page, in order]}."""
     futures = {}
     for pdf_path, page_data in page_data_by_file.items():
         body_size, size_to_level = stats_by_file[pdf_path]
@@ -1516,7 +1493,7 @@ def convert(pdf_path, out_path=None, force=False, jobs=1, use_ocr=True, options=
             selected = page_data[first_page - 1 - extract_first:last_page - extract_first]
             selected, removed_margins = _apply_running_head_stripping(
                 page_data, selected, size_to_level, body_size, options)
-            per_page_chunks = _convert_all_parallel(ex, selected, size_to_level, body_size)
+            per_page_chunks = _convert_all_parallel(ex, pdf_path, selected, size_to_level, body_size)
     else:
         print(f"Extracting {extract_span} page(s)...")
         page_data = []
@@ -1607,33 +1584,18 @@ def _write_split(doc_out, pdf_path, crc32, out_dir, page_count, options, fields)
     print(f"  wrote {len(files)} file(s) into {out_dir}")
 
 
-def find_pdfs(folder, recursive=False):
+def _find_files(folder, ext, recursive=False):
     if recursive:
         matches = []
         for root, _dirs, files in os.walk(folder):
             for name in files:
-                if name.lower().endswith(".pdf"):
+                if name.lower().endswith(ext):
                     matches.append(os.path.join(root, name))
         return sorted(matches)
     return sorted(
         os.path.join(folder, name)
         for name in os.listdir(folder)
-        if name.lower().endswith(".pdf")
-    )
-
-
-def find_markdown(folder, recursive=False):
-    if recursive:
-        matches = []
-        for root, _dirs, files in os.walk(folder):
-            for name in files:
-                if name.lower().endswith(".md"):
-                    matches.append(os.path.join(root, name))
-        return sorted(matches)
-    return sorted(
-        os.path.join(folder, name)
-        for name in os.listdir(folder)
-        if name.lower().endswith(".md")
+        if name.lower().endswith(ext)
     )
 
 
@@ -1645,7 +1607,7 @@ def list_cache(folder, recursive=False):
     (see build_document) already writes to every output, it doesn't add a
     separate cache index file of its own."""
     entries = []
-    for md_path in find_markdown(folder, recursive=recursive):
+    for md_path in _find_files(folder, ".md", recursive=recursive):
         fm = _read_front_matter(md_path)
         if not fm or "source_crc32" not in fm:
             continue  # not one of this script's outputs
@@ -1707,7 +1669,7 @@ def _convert_folder_shared_pool(tasks, force, jobs, use_ocr):
     print(f"Converting {len(pending)} PDF(s), {total_pages} page(s) total, with {jobs} worker(s)...")
 
     with ProcessPoolExecutor(max_workers=jobs) as ex:
-        specs = [(pdf_path, page_count, use_ocr) for pdf_path, _, _, page_count in pending]
+        specs = [(pdf_path, 0, page_count, use_ocr) for pdf_path, _, _, page_count in pending]
         page_data_by_file = _extract_all_parallel_multi(ex, jobs, specs)
 
         stats_by_file = {}
@@ -1729,7 +1691,7 @@ def _convert_folder_shared_pool(tasks, force, jobs, use_ocr):
 
 def convert_folder(folder, out_dir=None, recursive=False, force=False, jobs=1, use_ocr=True, options=None):
     options = options or {}
-    pdfs = find_pdfs(folder, recursive=recursive)
+    pdfs = _find_files(folder, ".pdf", recursive=recursive)
     if not pdfs:
         print(f"No PDF files found in {folder}", file=sys.stderr)
         return
