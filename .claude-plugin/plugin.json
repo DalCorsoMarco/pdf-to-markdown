@@ -1,7 +1,7 @@
 {
   "name": "pdf-to-markdown",
   "description": "Convert visually rich, multi-column PDFs into clean Markdown, deterministically -- zero model calls in the conversion path.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Marco Dal Corso"
   },
